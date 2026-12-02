@@ -70,7 +70,7 @@ pub enum CompileError {
     InvalidAclRule { rule_id: String, reason: String },
     #[error("ACL references unknown member: {0}")]
     UnknownAclMember(Uuid),
-    #[error("ACL references an ACL group not present in any credential grant: {0}")]
+    #[error("ACL references an unknown group: {0}")]
     UnknownAclGroup(String),
 }
 
@@ -89,14 +89,52 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
     });
     let credentials = normalized_credentials(&intent.credentials)?;
     validate_members(intent, &members, &credentials)?;
-    validate_acl(intent.acl_policy.as_ref(), &members, &credentials)?;
+    validate_acl(intent, intent.acl_policy.as_ref(), &members, &credentials)?;
 
     let addresses = assign_addresses(intent.virtual_cidr.as_deref(), &members)?;
-    let acl = compile_acl(intent.acl_policy.as_ref(), &members);
+    let acl = compile_acl(intent.acl_policy.as_ref(), &intent.groups, &members);
     let (networking_method, public_server_url, peer_urls) = compile_mode(&intent.mode)?;
+    let mut peer_urls = peer_urls;
+    let mut public_server_url = public_server_url;
+    use super::model::TransportProfile;
+    match intent.transport_profile {
+        TransportProfile::Balanced => {}
+        TransportProfile::TcpFirst => {
+            peer_urls.retain(|url| {
+                url.starts_with("tcp://") || url.starts_with("ws://") || url.starts_with("wss://")
+            });
+            if public_server_url.as_ref().is_some_and(|url| {
+                !(url.starts_with("tcp://")
+                    || url.starts_with("ws://")
+                    || url.starts_with("wss://"))
+            }) {
+                return Err(CompileError::InvalidUrl(public_server_url.take().unwrap()));
+            }
+            if networking_method == NetworkingMethod::Manual && peer_urls.is_empty() {
+                return Err(CompileError::EmptyPeerUrls);
+            }
+        }
+        TransportProfile::WebsocketOnly => {
+            if peer_urls
+                .iter()
+                .chain(public_server_url.iter())
+                .any(|url| !url.starts_with("ws://") && !url.starts_with("wss://"))
+                || (peer_urls.is_empty() && public_server_url.is_none())
+            {
+                return Err(CompileError::InvalidUrl(
+                    "websocket-only requires WebSocket peers".to_owned(),
+                ));
+            }
+        }
+        TransportProfile::RelayOnly => {
+            if peer_urls.is_empty() && public_server_url.is_none() {
+                return Err(CompileError::EmptyPeerUrls);
+            }
+        }
+    }
     let managed_credentials: Vec<ManagedCredentialConfig> = credentials
         .iter()
-        .map(|credential| compile_managed_credential(credential))
+        .map(|credential| effective_managed_credential(intent, credential))
         .collect();
 
     let compiled_members = members
@@ -127,6 +165,17 @@ pub fn compile(intent: &CentralNetworkIntent) -> Result<CompiledNetwork, Compile
                 networking_method: Some(networking_method as i32),
                 public_server_url: public_server_url.clone(),
                 peer_urls: peer_urls.clone(),
+                disable_udp_hole_punching: (intent.transport_profile != TransportProfile::Balanced)
+                    .then_some(true),
+                disable_quic_input: (intent.transport_profile != TransportProfile::Balanced)
+                    .then_some(true),
+                disable_p2p: matches!(
+                    intent.transport_profile,
+                    TransportProfile::WebsocketOnly | TransportProfile::RelayOnly
+                )
+                .then_some(true),
+                relay_all_peer_rpc: (intent.transport_profile == TransportProfile::RelayOnly)
+                    .then_some(true),
                 secure_mode: if temporary {
                     Some(SecureModeConfig {
                         enabled: true,
@@ -208,6 +257,20 @@ fn apply_member_override(
     merged.secure_mode = base.secure_mode;
     merged.managed_credentials = base.managed_credentials;
     merged.acl = base.acl;
+    if base.disable_udp_hole_punching == Some(true) {
+        merged.disable_udp_hole_punching = Some(true);
+    }
+    if base.disable_quic_input == Some(true) {
+        merged.disable_quic_input = Some(true);
+    }
+    if base.disable_p2p == Some(true) {
+        merged.disable_p2p = Some(true);
+        merged.p2p_only = Some(false);
+        merged.need_p2p = Some(false);
+    }
+    if base.relay_all_peer_rpc == Some(true) {
+        merged.relay_all_peer_rpc = Some(true);
+    }
     merged.credential_file = None;
     merged
 }
@@ -218,6 +281,17 @@ fn validate_network(intent: &CentralNetworkIntent) -> Result<(), CompileError> {
     }
     if intent.network_name.trim().is_empty() {
         return Err(CompileError::EmptyNetworkName);
+    }
+    if matches!(intent.mode, NetworkMode::Gateway { .. })
+        && intent
+            .network_name
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ',' | '*' | '?'))
+    {
+        return Err(CompileError::InvalidMemberConfig {
+            member_id: Uuid::nil(),
+            reason: "gateway network name must be a literal relay whitelist entry".to_owned(),
+        });
     }
     if intent.network_secret.is_empty() {
         return Err(CompileError::EmptyNetworkSecret);
@@ -260,6 +334,13 @@ fn compile_mode(
 
 fn validate_url(value: &str) -> Result<(), CompileError> {
     let url = url::Url::parse(value).map_err(|_| CompileError::InvalidUrl(value.to_owned()))?;
+    if matches!(
+        url.scheme(),
+        "tcp" | "udp" | "ws" | "wss" | "quic" | "http" | "https" | "txt" | "srv"
+    ) && url.host_str().is_none()
+    {
+        return Err(CompileError::InvalidUrl(value.to_owned()));
+    }
     validate_manual_url(&url).map_err(|_| CompileError::InvalidUrl(value.to_owned()))
 }
 
@@ -296,11 +377,14 @@ fn normalized_credentials(
             .grant
             .acl_groups
             .iter()
-            .any(|group| group.trim().is_empty())
+            .any(|group| group.trim().is_empty() || group.trim() != group)
         {
             return Err(CompileError::InvalidMemberCredential {
                 member_id: Uuid::nil(),
-                reason: format!("credential {} contains an empty ACL group", credential.id),
+                reason: format!(
+                    "credential {} contains a non-canonical ACL group",
+                    credential.id
+                ),
             });
         }
     }
@@ -332,9 +416,17 @@ fn validate_members(
     credentials: &[&NetworkCredentialIntent],
 ) -> Result<(), CompileError> {
     let mut device_ids = HashSet::new();
+    let mut member_ids = HashSet::new();
+    let mut member_credentials = HashSet::new();
     let credential_by_id = credentials_by_id(credentials);
 
     for member in members {
+        if !member_ids.insert(member.id) {
+            return Err(CompileError::InvalidMemberCredential {
+                member_id: member.id,
+                reason: "duplicate member id".to_owned(),
+            });
+        }
         if member.device_id.trim().is_empty() || !device_ids.insert(member.device_id.as_str()) {
             return Err(CompileError::DuplicateDevice(member.device_id.clone()));
         }
@@ -349,6 +441,12 @@ fn validate_members(
             }
             continue;
         };
+        if !member_credentials.insert(credential_id) {
+            return Err(CompileError::InvalidMemberCredential {
+                member_id: member.id,
+                reason: "member credential is already assigned to another member".to_owned(),
+            });
+        }
         if member.acl_group_secret.is_some() {
             return Err(CompileError::InvalidMemberCredential {
                 member_id: member.id,
@@ -515,15 +613,68 @@ fn compile_managed_credential(credential: &NetworkCredentialIntent) -> ManagedCr
     }
 }
 
+pub(crate) fn effective_managed_credential(
+    intent: &CentralNetworkIntent,
+    credential: &NetworkCredentialIntent,
+) -> ManagedCredentialConfig {
+    let mut compiled = compile_managed_credential(credential);
+    if let Some(member) = intent
+        .members
+        .iter()
+        .find(|member| member.credential_id.as_deref() == Some(credential.id.as_str()))
+    {
+        compiled.groups.push(member_group_name(member.id));
+        compiled.groups.extend(
+            intent
+                .groups
+                .iter()
+                .filter(|group| group.member_ids.contains(&member.id))
+                .map(|group| group.name.clone()),
+        );
+        compiled.groups.sort();
+        compiled.groups.dedup();
+    }
+    compiled
+}
+
 fn validate_acl(
+    intent: &CentralNetworkIntent,
     policy: Option<&AclPolicy>,
     members: &[&NetworkMemberIntent],
     credentials: &[&NetworkCredentialIntent],
 ) -> Result<(), CompileError> {
+    let member_ids: HashSet<_> = members.iter().map(|member| member.id).collect();
+    let mut group_names = HashSet::new();
+    let mut group_ids = HashSet::new();
+    for group in &intent.groups {
+        if group.name.trim().is_empty()
+            || group.name.trim() != group.name
+            || group.name.starts_with("member:")
+            || group.member_ids.is_empty()
+            || !group_names.insert(group.name.as_str())
+            || !group_ids.insert(group.id)
+        {
+            return Err(CompileError::InvalidAclRule {
+                rule_id: group.name.clone(),
+                reason: "invalid or duplicate group".to_owned(),
+            });
+        }
+        let mut group_members = HashSet::new();
+        for member_id in &group.member_ids {
+            if !group_members.insert(member_id) {
+                return Err(CompileError::InvalidAclRule {
+                    rule_id: group.name.clone(),
+                    reason: "duplicate group member".to_owned(),
+                });
+            }
+            if !member_ids.contains(member_id) {
+                return Err(CompileError::UnknownAclMember(*member_id));
+            }
+        }
+    }
     let Some(policy) = policy else {
         return Ok(());
     };
-    let member_ids: HashSet<_> = members.iter().map(|member| member.id).collect();
     let granted_groups: HashSet<&str> = credentials
         .iter()
         .flat_map(|credential| credential.grant.acl_groups.iter().map(String::as_str))
@@ -551,7 +702,9 @@ fn validate_acl(
                 AclSource::Member { member_id } => {
                     return Err(CompileError::UnknownAclMember(*member_id));
                 }
-                AclSource::Group { name } if granted_groups.contains(name.as_str()) => {}
+                AclSource::Group { name }
+                    if granted_groups.contains(name.as_str())
+                        || group_names.contains(name.as_str()) => {}
                 AclSource::Group { name } => {
                     return Err(CompileError::UnknownAclGroup(name.clone()));
                 }
@@ -560,6 +713,10 @@ fn validate_acl(
         for destination in &rule.destinations {
             let member_id = match destination {
                 AclDestination::All => continue,
+                AclDestination::Group { name } if group_names.contains(name.as_str()) => continue,
+                AclDestination::Group { name } => {
+                    return Err(CompileError::UnknownAclGroup(name.clone()));
+                }
                 AclDestination::Member { member_id } | AclDestination::Subnet { member_id, .. } => {
                     member_id
                 }
@@ -621,6 +778,7 @@ fn validate_protocol_target(rule_id: &str, target: &AclProtocolTarget) -> Result
 
 fn compile_acl(
     policy: Option<&AclPolicy>,
+    groups: &[super::model::NetworkGroupIntent],
     members: &[&NetworkMemberIntent],
 ) -> HashMap<Uuid, Option<Acl>> {
     let Some(policy) = policy else {
@@ -658,17 +816,24 @@ fn compile_acl(
         {
             Vec::new()
         } else {
-            let mut groups = Vec::new();
+            let mut source_group_names = Vec::new();
             for source in &policy_rule.sources {
                 match source {
                     AclSource::All => unreachable!("handled above"),
                     AclSource::Member { member_id } => {
-                        groups.push(member_group_name(*member_id));
+                        source_group_names.push(member_group_name(*member_id));
                     }
-                    AclSource::Group { name } => groups.push(name.clone()),
+                    AclSource::Group { name } => {
+                        if let Some(group) = groups.iter().find(|group| &group.name == name) {
+                            source_group_names
+                                .extend(group.member_ids.iter().map(|id| member_group_name(*id)));
+                        } else {
+                            source_group_names.push(name.clone());
+                        }
+                    }
                 }
             }
-            groups
+            source_group_names
         };
         source_groups.sort();
         source_groups.dedup();
@@ -679,6 +844,14 @@ fn compile_acl(
                 AclDestination::All => members
                     .iter()
                     .map(|member| (member.id, false, Vec::new()))
+                    .collect(),
+                AclDestination::Group { name } => groups
+                    .iter()
+                    .find(|group| &group.name == name)
+                    .expect("validated ACL group")
+                    .member_ids
+                    .iter()
+                    .map(|id| (*id, false, Vec::new()))
                     .collect(),
                 AclDestination::Member { member_id } => {
                     vec![(*member_id, false, Vec::new())]
@@ -880,7 +1053,154 @@ mod tests {
                     }],
                 }],
             }),
+            groups: Vec::new(),
+            transport_profile: Default::default(),
         }
+    }
+
+    #[test]
+    fn group_policy_targets_members_and_rejects_invalid_membership() {
+        let mut network = intent();
+        network.groups = vec![super::super::model::NetworkGroupIntent {
+            id: Uuid::from_u128(10),
+            name: "database".into(),
+            member_ids: vec![Uuid::from_u128(1)],
+        }];
+        network.acl_policy.as_mut().unwrap().rules[0].destinations = vec![AclDestination::Group {
+            name: "database".into(),
+        }];
+        let compiled = compile(&network).unwrap();
+        let target = compiled
+            .members
+            .iter()
+            .find(|member| member.member_id == Uuid::from_u128(1))
+            .unwrap();
+        assert_eq!(
+            target
+                .network_config
+                .acl
+                .as_ref()
+                .unwrap()
+                .acl_v1
+                .as_ref()
+                .unwrap()
+                .chains[0]
+                .rules
+                .len(),
+            1
+        );
+        network.groups[0].member_ids = vec![Uuid::from_u128(99)];
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::UnknownAclMember(_))
+        ));
+    }
+
+    #[test]
+    fn validation_rejects_group_identity_collisions_and_bad_endpoints() {
+        let mut network = intent();
+        network
+            .groups
+            .push(super::super::model::NetworkGroupIntent {
+                id: Uuid::from_u128(10),
+                name: member_group_name(network.members[0].id),
+                member_ids: vec![network.members[0].id],
+            });
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidAclRule { .. })
+        ));
+        network.groups[0].name = "developers".into();
+        network.groups[0].member_ids.push(network.members[0].id);
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidAclRule { .. })
+        ));
+        network.groups.clear();
+        network.mode = NetworkMode::Manual {
+            peer_urls: vec!["tcp:///missing-host".into()],
+        };
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidUrl(_))
+        ));
+        network.mode = NetworkMode::Gateway {
+            peer_url: "tcp://gateway.example:22020".into(),
+        };
+        network.network_name = "tenant*".into();
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidMemberConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn restrictive_profile_cannot_be_undone_by_member_override() {
+        let mut network = intent();
+        network.mode = NetworkMode::Manual {
+            peer_urls: vec!["wss://relay.example:443".into()],
+        };
+        network.transport_profile = super::super::model::TransportProfile::WebsocketOnly;
+        network.members[0].config_override = Some(NetworkConfig {
+            disable_p2p: Some(false),
+            p2p_only: Some(true),
+            need_p2p: Some(true),
+            disable_udp_hole_punching: Some(false),
+            disable_quic_input: Some(false),
+            ..Default::default()
+        });
+        let compiled = compile(&network).unwrap();
+        let config = &compiled
+            .members
+            .iter()
+            .find(|member| member.member_id == network.members[0].id)
+            .unwrap()
+            .network_config;
+        assert_eq!(
+            (config.disable_p2p, config.p2p_only, config.need_p2p),
+            (Some(true), Some(false), Some(false))
+        );
+        assert_eq!(
+            (config.disable_udp_hole_punching, config.disable_quic_input),
+            (Some(true), Some(true))
+        );
+    }
+
+    #[test]
+    fn websocket_profile_rejects_tcp_peers() {
+        let mut network = intent();
+        network.transport_profile = super::super::model::TransportProfile::WebsocketOnly;
+        assert!(matches!(
+            compile(&network),
+            Err(CompileError::InvalidUrl(_))
+        ));
+    }
+
+    #[test]
+    fn restrictive_profiles_disable_direct_and_udp_paths() {
+        let mut network = intent();
+        network.transport_profile = super::super::model::TransportProfile::TcpFirst;
+        let compiled = compile(&network).unwrap();
+        assert_eq!(
+            compiled.members[0].network_config.disable_udp_hole_punching,
+            Some(true)
+        );
+        assert_eq!(
+            compiled.members[0].network_config.disable_quic_input,
+            Some(true)
+        );
+        network.mode = NetworkMode::Manual {
+            peer_urls: vec!["wss://relay.example:443".into()],
+        };
+        network.transport_profile = super::super::model::TransportProfile::WebsocketOnly;
+        let compiled = compile(&network).unwrap();
+        assert_eq!(compiled.members[0].network_config.disable_p2p, Some(true));
+        network.transport_profile = super::super::model::TransportProfile::RelayOnly;
+        let compiled = compile(&network).unwrap();
+        assert_eq!(
+            compiled.members[0].network_config.relay_all_peer_rpc,
+            Some(true)
+        );
     }
 
     #[test]

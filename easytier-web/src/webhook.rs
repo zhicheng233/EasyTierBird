@@ -343,7 +343,7 @@ pub struct ValidateTokenRequest {
     pub failed_instance_ids: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct ValidateTokenResponse {
     pub valid: bool,
     #[serde(default)]
@@ -352,6 +352,12 @@ pub struct ValidateTokenResponse {
     pub binding_version: u64,
     #[serde(default)]
     pub config_revision: String,
+    #[serde(skip)]
+    pub user_id: Option<i32>,
+    #[serde(skip)]
+    pub enrollment_pending: bool,
+    #[serde(skip)]
+    pub assigned_node_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -906,7 +912,10 @@ mod tests {
     async fn node_connected_transport_error_is_retryable() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let close_without_reply = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
         let webhook = WebhookConfig::new(Some(format!("http://{addr}")), None, None, None, None);
 
         let error = tokio::time::timeout(
@@ -916,6 +925,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap_err();
+        close_without_reply.await.unwrap();
 
         assert!(matches!(error, WebhookDeliveryError::Transport(_)));
         assert!(error.is_retryable());

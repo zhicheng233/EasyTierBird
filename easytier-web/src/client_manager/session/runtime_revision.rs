@@ -354,7 +354,7 @@ async fn prepare_reconcile_round(
     req: HeartbeatRequest,
 ) -> RoundStatus<ReconcileRound> {
     let Some(machine_id) = req.machine_id.map(uuid::Uuid::from) else {
-        tracing::warn!(?req, "Machine id is not set, ignore");
+        tracing::warn!("Machine id is not set, ignore");
         return RoundStatus::Skip;
     };
     if !SessionRpcService::runtime_heartbeat_is_current(session_data, &req).await {
@@ -362,23 +362,15 @@ async fn prepare_reconcile_round(
         return RoundStatus::Skip;
     }
 
-    let user_id = match storage
-        .db
-        .get_user_id_by_token(req.user_token.clone())
-        .await
-    {
-        Ok(Some(user_id)) => user_id,
-        Ok(None) => {
-            tracing::info!(
-                machine_id = ?req.machine_id,
-                "user not found by heartbeat token"
-            );
+    let user_id = {
+        let Some(data) = session_data.upgrade() else {
+            return RoundStatus::Stop;
+        };
+        let data = data.read().await;
+        let Some(token) = data.storage_token.as_ref() else {
             return RoundStatus::Skip;
-        }
-        Err(e) => {
-            tracing::error!("Failed to get user id by token, error: {:?}", e);
-            return RoundStatus::Skip;
-        }
+        };
+        token.user_id
     };
 
     let (
@@ -1418,6 +1410,7 @@ mod tests {
             webhook_validation::WebhookHeartbeatValidation {
                 config_revision: "current".to_owned(),
                 binding_version: 1,
+                ..Default::default()
             },
             user_id,
             0,
@@ -1559,6 +1552,7 @@ mod tests {
             webhook_validation::WebhookHeartbeatValidation {
                 config_revision: revision.to_owned(),
                 binding_version: 1,
+                ..Default::default()
             },
             round.user_id,
             epoch,

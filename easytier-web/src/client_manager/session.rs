@@ -146,6 +146,8 @@ pub struct SessionData {
     heartbeat_count: std::sync::atomic::AtomicU32,
     session_identity: Option<HeartbeatIdentity>,
     auth_state: SessionAuthState,
+    enrollment_pending: bool,
+    assigned_node_token: Option<String>,
     webhook_connected_binding_version: Option<u64>,
     webhook_validation_dirty: bool,
     webhook_validation_change_epoch: u64,
@@ -179,6 +181,8 @@ impl SessionData {
             heartbeat_count: std::sync::atomic::AtomicU32::new(0),
             session_identity: None,
             auth_state: SessionAuthState::Init,
+            enrollment_pending: false,
+            assigned_node_token: None,
             webhook_connected_binding_version: None,
             webhook_validation_dirty: false,
             webhook_validation_change_epoch: 0,
@@ -651,10 +655,21 @@ impl SessionRpcService {
         let identity = Self::heartbeat_identity(req, machine_id);
         match data.session_identity.as_ref() {
             Some(existing) if existing != &identity => {
-                anyhow::bail!(
-                    "Heartbeat identity does not match session token, machine_id: {:?}",
-                    machine_id
-                );
+                if data.assigned_node_token.as_deref() != Some(identity.token.as_str())
+                    || existing.machine_id != identity.machine_id
+                    || existing.runtime_id != identity.runtime_id
+                {
+                    anyhow::bail!(
+                        "Heartbeat identity does not match session token, machine_id: {:?}",
+                        machine_id
+                    );
+                }
+                data.session_identity = Some(identity);
+                data.assigned_node_token = None;
+                data.webhook_validation_change_epoch =
+                    data.webhook_validation_change_epoch.wrapping_add(1);
+                data.webhook_validation_dirty = true;
+                data.webhook_validation_notify.notify_one();
             }
             Some(_) => {}
             None => data.session_identity = Some(identity),
@@ -783,8 +798,10 @@ impl SessionRpcService {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
             let notify = failure_notify.or_else(|| {
-                should_notify_webhook_validation(heartbeat_count)
-                    .then(|| Self::mark_webhook_validation_dirty_locked(&mut data))
+                ((data.enrollment_pending && data.assigned_node_token.is_none())
+                    || (!data.enrollment_pending
+                        && should_notify_webhook_validation(heartbeat_count)))
+                .then(|| Self::mark_webhook_validation_dirty_locked(&mut data))
             });
             let authorized = data.auth_state.is_authorized();
             if let Some(storage_token) = data.storage_token.clone() {
@@ -807,7 +824,11 @@ impl SessionRpcService {
         if let Some(notify) = notify {
             notify.notify_one();
         }
-        Ok(self.heartbeat_response())
+        let data = self.data.read().await;
+        let mut response = self.heartbeat_response();
+        response.enrollment_pending = data.enrollment_pending.then_some(true);
+        response.assigned_node_token = data.assigned_node_token.clone();
+        Ok(response)
     }
 
     async fn handle_heartbeat(
@@ -1259,6 +1280,34 @@ mod tests {
                 None, None, None, None, None,
             )),
         )
+    }
+
+    #[tokio::test]
+    async fn pending_session_accepts_only_its_issued_token() {
+        let machine = uuid::Uuid::new_v4();
+        let mut data = failure_state_test_data().await;
+        let initial = heartbeat_request("ets_setup", machine);
+        SessionRpcService::ensure_session_identity_locked(&mut data, &initial, machine).unwrap();
+        data.enrollment_pending = true;
+        data.assigned_node_token = Some("etn_assigned".to_owned());
+        assert!(
+            SessionRpcService::ensure_session_identity_locked(
+                &mut data,
+                &heartbeat_request("etn_other", machine),
+                machine
+            )
+            .is_err()
+        );
+        assert!(!data.auth_state.is_authorized());
+        SessionRpcService::ensure_session_identity_locked(
+            &mut data,
+            &heartbeat_request("etn_assigned", machine),
+            machine,
+        )
+        .unwrap();
+        assert!(data.assigned_node_token.is_none());
+        assert!(data.webhook_validation_dirty);
+        assert!(!data.auth_state.is_authorized());
     }
 
     #[tokio::test]
@@ -2142,6 +2191,7 @@ mod tests {
             webhook_validation::WebhookHeartbeatValidation {
                 config_revision: "rev-1".to_string(),
                 binding_version: 7,
+                ..Default::default()
             },
             user_id,
             validation_change_epoch,
@@ -2312,6 +2362,7 @@ mod tests {
             webhook_validation::WebhookHeartbeatValidation {
                 config_revision: "rev-1".to_string(),
                 binding_version: 7,
+                ..Default::default()
             },
             user_id,
             validation_change_epoch,

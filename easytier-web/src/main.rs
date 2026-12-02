@@ -100,6 +100,10 @@ struct Cli {
     )]
     config_server_host: Option<String>,
 
+    /// Require HTTPS for the session cookie; disable only for local HTTP development.
+    #[arg(long, env = "ET_SESSION_COOKIE_SECURE", default_value_t = true, action = clap::ArgAction::Set)]
+    session_cookie_secure: bool,
+
     #[arg(
         long,
         short='a',
@@ -235,6 +239,10 @@ pub struct FeatureFlags {
         help = t!("cli.allow_auto_create_user").to_string()
     )]
     pub allow_auto_create_user: bool,
+
+    /// Allow pre-enrollment username tokens in central mode for migration only.
+    #[arg(long, env = "ET_ALLOW_LEGACY_USERNAME_TOKENS")]
+    pub allow_legacy_username_tokens: bool,
 }
 
 impl LoggingConfigLoader for &Cli {
@@ -334,7 +342,7 @@ async fn main() {
             eprintln!(
                 "When frontend and API are deployed separately, you must specify the frontend URL"
             );
-            eprintln!("Example: --oidc-frontend-base-url http://your-frontend-domain.com");
+            eprintln!("Example: --oidc-frontend-base-url https://your-frontend-domain.com");
             std::process::exit(1);
         }
     }
@@ -355,6 +363,7 @@ async fn main() {
             webhook_config.with_handler(Arc::new(central_network::device_auth::DeviceAuth::new(
                 db.clone(),
                 feature_flags.allow_auto_create_user,
+                feature_flags.allow_legacy_username_tokens,
             )));
     } else if cli.gateway_peer_url.is_some() {
         eprintln!("Gateway requires central network mode; remove --webhook-url");
@@ -474,6 +483,7 @@ async fn main() {
         cli.config_server_protocol.clone(),
         cli.config_server_port,
         cli.config_server_host.clone(),
+        cli.session_cookie_secure,
     )
     .await
     .unwrap()

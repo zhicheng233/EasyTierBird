@@ -15,9 +15,13 @@ use crate::{
 
 pub(super) const VALIDATION_RETRY_MS: u64 = 60_000;
 
+#[derive(Default)]
 pub(super) struct WebhookHeartbeatValidation {
     pub(super) config_revision: String,
     pub(super) binding_version: u64,
+    pub(super) user_id: Option<i32>,
+    pub(super) enrollment_pending: bool,
+    pub(super) assigned_node_token: Option<String>,
 }
 
 pub(super) struct WebhookValidationInput {
@@ -86,6 +90,9 @@ async fn request_heartbeat_validation(
     Ok(Some(WebhookHeartbeatValidation {
         config_revision: resp.config_revision,
         binding_version: resp.binding_version,
+        user_id: resp.user_id,
+        enrollment_pending: resp.enrollment_pending,
+        assigned_node_token: resp.assigned_node_token,
     }))
 }
 
@@ -242,6 +249,12 @@ pub(super) async fn run_round(
     input: WebhookValidationInput,
     validation_change_epoch: u64,
 ) -> anyhow::Result<()> {
+    let db = input.storage.db().clone();
+    let _enrollment_guard = if input.webhook_config.has_external_endpoint() {
+        None
+    } else {
+        Some(db.enrollment_session_lock.lock().await)
+    };
     let persisted_config_revision = persisted_config_revision_for_token(
         &input.storage,
         &input.req.user_token,
@@ -264,7 +277,28 @@ pub(super) async fn run_round(
         return Ok(());
     };
 
-    let user_id = resolve_user_id(&input.storage, &input.req.user_token).await?;
+    if validation.enrollment_pending {
+        if let Some(session_data) = session_data.upgrade() {
+            let mut data = session_data.write().await;
+            if data.webhook_validation_change_epoch == validation_change_epoch
+                && data.req.as_ref().is_some_and(|req| {
+                    SessionRpcService::heartbeat_matches_identity(
+                        req,
+                        &input.req.user_token,
+                        input.machine_id,
+                    )
+                })
+            {
+                data.enrollment_pending = true;
+                data.assigned_node_token = validation.assigned_node_token;
+            }
+        }
+        return Ok(());
+    }
+    let user_id = match validation.user_id {
+        Some(user_id) => user_id,
+        None => resolve_user_id(&input.storage, &input.req.user_token).await?,
+    };
     apply_success(
         &session_data,
         input,
@@ -395,6 +429,7 @@ pub(super) async fn apply_success(
     let WebhookHeartbeatValidation {
         config_revision,
         binding_version,
+        ..
     } = validation;
 
     let Some(session_data) = session_data.upgrade() else {
@@ -463,6 +498,7 @@ pub(super) async fn apply_success(
             user_id,
         });
         let storage_token = storage_token.clone();
+        data.enrollment_pending = false;
         data.auth_state = SessionAuthState::Authorized;
         data.binding_version = Some(binding_version);
         data.webhook_config_revision = Some(config_revision);
@@ -610,6 +646,7 @@ mod tests {
                 WebhookHeartbeatValidation {
                     config_revision: "current".to_owned(),
                     binding_version: if attempt == 99 { 2 } else { 1 },
+                    ..Default::default()
                 },
                 user_id,
                 epoch,
@@ -726,6 +763,7 @@ mod tests {
             WebhookHeartbeatValidation {
                 config_revision: "rev-applied".to_string(),
                 binding_version: 1,
+                ..Default::default()
             },
             user_id,
             validation_change_epoch,
@@ -939,6 +977,7 @@ mod tests {
             WebhookHeartbeatValidation {
                 config_revision: "rev-1".to_string(),
                 binding_version: 9,
+                ..Default::default()
             },
             1,
             stale_epoch,

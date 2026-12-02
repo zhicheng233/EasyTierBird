@@ -18,6 +18,23 @@ pub struct DeviceHeartbeatRecord {
 }
 
 impl Db {
+    pub(crate) async fn upsert_legacy_device_heartbeat(
+        &self,
+        record: DeviceHeartbeatRecord,
+    ) -> Result<bool, DbErr> {
+        let now = chrono::Utc::now().fixed_offset();
+        let result = sqlx::query(
+            "INSERT INTO devices (user_id, machine_id, hostname, easytier_version, device_os, client_url, first_seen_time, last_seen_time) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, machine_id) DO UPDATE SET \
+             hostname = excluded.hostname, easytier_version = excluded.easytier_version, \
+             device_os = excluded.device_os, client_url = excluded.client_url, last_seen_time = excluded.last_seen_time \
+             WHERE devices.credential_id IS NULL"
+        )
+        .bind(record.user_id).bind(record.machine_id.to_string()).bind(record.hostname)
+        .bind(record.easytier_version).bind(record.device_os).bind(record.client_url)
+        .bind(now).bind(now).execute(&self.db).await.map_err(sqlx_db_error)?;
+        Ok(result.rows_affected() != 0)
+    }
     pub async fn upsert_device_heartbeat(
         &self,
         record: DeviceHeartbeatRecord,

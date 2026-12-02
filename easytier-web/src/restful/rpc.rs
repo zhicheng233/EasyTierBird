@@ -6,7 +6,6 @@ use axum::{
     http::StatusCode,
     routing::post,
 };
-use axum_login::AuthUser as _;
 use easytier::proto::{
     api::{
         config::{ConfigRpc, GetConfigRequest, PatchConfigRequest},
@@ -350,11 +349,18 @@ pub async fn handle_proxy_rpc(
     Path(machine_id): Path<uuid::Uuid>,
     Json(mut req): Json<ProxyRpcRequest>,
 ) -> Result<Json<serde_json::Value>, HttpHandleError> {
-    let user_id = auth_session
-        .user
-        .as_ref()
-        .ok_or((StatusCode::UNAUTHORIZED, other_error("Unauthorized").into()))?
-        .id();
+    let mutation = proxy_rpc_mutates_runtime_config(&req.service_name, &req.method_name);
+    let method = req.method_name.to_ascii_lowercase();
+    let permission = if mutation
+        || !["get", "list", "show", "dump", "collect", "validate"]
+            .iter()
+            .any(|prefix| method.starts_with(prefix))
+    {
+        "network:write"
+    } else {
+        "network:read"
+    };
+    let user_id = super::require_permission(&auth_session, permission).await?;
 
     let _mutation = if proxy_rpc_mutates_runtime_config(&req.service_name, &req.method_name) {
         Some(network_service.lock_mutations().await)

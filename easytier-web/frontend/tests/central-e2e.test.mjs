@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -51,14 +52,17 @@ async function waitFor(check, label, timeout = 30000) {
     throw new Error(`Timed out waiting for ${label}`);
 }
 
-function startWeb(database, apiPort, configPort, gatewayHost) {
+function startWeb(database, apiPort, configPort, gatewayHost, gatewayPort = configPort, relayData = false) {
     const child = spawn(webBinary, [
         '--db', database,
         '--api-server-addr', '127.0.0.1',
         '--api-server-port', String(apiPort),
         '--config-server-protocol', 'tcp',
         '--config-server-port', String(configPort),
-        '--gateway-peer-url', `tcp://${gatewayHost}:${configPort}`,
+        '--config-server-host', `tcp://${gatewayHost}:${gatewayPort}`,
+        '--session-cookie-secure=false',
+        '--gateway-peer-url', `tcp://${gatewayHost}:${gatewayPort}`,
+        ...(relayData ? ['--gateway-relay-data'] : []),
         '--console-log-level', 'error',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
@@ -75,12 +79,12 @@ async function stopWeb(web) {
     }
 }
 
-function startCore(coreConfig, gatewayHost, configPort) {
+function startCore(coreConfig, enrollmentUrl) {
     const child = spawn('docker', ['exec', 'rust', 'sh', '-c', `
         echo $$ > ${coreConfig}/core.pid
         exec ${coreBinary} \
-            --config-server tcp://${gatewayHost}:${configPort}/${username} \
-            --machine-id ${machineId} --config-dir ${coreConfig} \
+            --config-server '${enrollmentUrl}' \
+            --machine-id ${machineId} --config-dir ${coreConfig} --state-dir ${coreConfig} \
             --no-listener --hostname e2e-device --console-log-level error
     `], { stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
@@ -110,7 +114,7 @@ function credentialPeers(rpcPort) {
 }
 
 async function stopCore(core, coreConfig) {
-    if (!core) return;
+    if (!core || core.stopped) return;
     const pid = await readFile(join(coreConfig, 'core.pid'), 'utf8').catch(() => null);
     if (pid) {
         try { docker('kill', '-INT', pid.trim()); } catch { /* Core already exited. */ }
@@ -119,6 +123,7 @@ async function stopCore(core, coreConfig) {
         await Promise.race([new Promise(resolveExit => core.child.once('exit', resolveExit)), delay(3000)]);
         if (core.child.exitCode === null) core.child.kill('SIGTERM');
     }
+    core.stopped = true;
 }
 
 function seedUser(database) {
@@ -153,11 +158,18 @@ function protoUuid(uuid) {
     return Object.fromEntries([0, 1, 2, 3].map(index =>
         [`part${index + 1}`, parseInt(hex.slice(index * 8, index * 8 + 8), 16)]));
 }
+function sameMachineId(value, id) {
+    if (typeof value === 'string') return value === id;
+    if (!value || typeof value !== 'object') return false;
+    const expected = protoUuid(id);
+    return value.part1 === expected.part1 && value.part2 === expected.part2
+        && value.part3 === expected.part3 && value.part4 === expected.part4;
+}
 
-async function nodeRpc(context, networkId, method) {
-    const response = await context.request.post(`/api/v1/machines/${machineId}/proxy-rpc`, {
+async function nodeRpc(context, networkId, method, deviceId = machineId, service = 'api.instance.PeerManageRpcService') {
+    const response = await context.request.post(`/api/v1/machines/${deviceId}/proxy-rpc`, {
         data: {
-            service_name: 'api.instance.PeerManageRpcService',
+            service_name: service,
             method_name: method,
             payload: { instance: { id: protoUuid(networkId) } },
         },
@@ -197,7 +209,22 @@ test('browser, Web API, database and Core agree on central network lifecycle', {
         const page = await context.newPage();
         await login(page);
 
-        core = startCore(coreConfig, gatewayHost, configPort);
+        const keyResponse = await context.request.post('/api/v1/enrollment-keys', {
+            data: { expires_in_seconds: 600, max_uses: 1, default_groups: [] },
+        });
+        assert.equal(keyResponse.status(), 200, await keyResponse.text());
+        const { command } = await keyResponse.json();
+        const enrollmentUrl = command.match(/-w '(tcp:\/\/[a-z0-9.:-]+\/ets_[A-Za-z0-9_-]+)'$/i)?.[1];
+        assert.ok(enrollmentUrl, 'Setup key response has no valid enrollment command');
+        core = startCore(coreConfig, enrollmentUrl);
+        await waitFor(async () => (await api(context, '/devices')).devices.some(
+            device => device.machine_id === machineId && device.status === 'pending'), 'pending enrollment');
+        assert.equal((await api(context, '/machines')).machines.some(machine => machine.online && sameMachineId(machine.info?.machine_id, machineId)), false);
+        await waitFor(async () => {
+            const response = await context.request.post(`/api/v1/devices/${machineId}/approve`, { data: { groups: [] } });
+            assert.ok([200, 409].includes(response.status()), await response.text());
+            return response.ok();
+        }, 'confirmed enrollment approval');
         await waitFor(async () => {
             const { machines } = await api(context, '/machines');
             return machines.some(machine => machine.info.hostname === 'e2e-device');
@@ -336,7 +363,7 @@ test('browser, Web API, database and Core agree on central network lifecycle', {
         web = startWeb(database, apiPort, configPort, gatewayHost);
         await waitFor(async () => (await fetch(`${base}/api_meta.js`)).ok, 'restarted Web server');
         await login(page);
-        core = startCore(coreConfig, gatewayHost, configPort);
+        core = startCore(coreConfig, enrollmentUrl);
         await waitFor(async () => {
             const { machines } = await api(context, '/machines');
             return machines.some(machine => machine.info.hostname === 'e2e-device' && machine.online);
@@ -348,6 +375,10 @@ test('browser, Web API, database and Core agree on central network lifecycle', {
         await waitFor(async () => !(await readdir(coreConfig)).includes(`${networkId}.toml`),
             'removed Core config file');
         assert.deepEqual((await api(context, `/networks/${networkId}/members`)).members, []);
+        assert.equal((await context.request.post(`/api/v1/devices/${machineId}/revoke`)).status(), 204);
+        await waitFor(async () => !(await api(context, '/machines')).machines.some(
+            machine => machine.info.machine_id === machineId && machine.online), 'revoked device disconnected');
+        assert.equal((await api(context, '/devices')).devices.find(device => device.machine_id === machineId)?.status, 'revoked');
     } catch (error) {
         throw new Error(`${error.message}\nWeb logs:\n${web.logs()}\nCore logs:\n${core?.logs() ?? ''}\nCredential Core logs:\n${credentialCores.map(item => item.logs()).join('\n')}`, { cause: error });
     } finally {
@@ -357,6 +388,172 @@ test('browser, Web API, database and Core agree on central network lifecycle', {
         }
         await stopCore(core, coreConfig);
         await stopWeb(web);
+        await rm(temp, { recursive: true, force: true });
+    }
+});
+
+// Requires Linux, a privileged rust container sharing the repository path,
+// iproute2, Python 3, TUN, and built Web/Core/CLI binaries plus Chromium.
+test('two managed nodes enforce group policy and survive restart and revocation', { timeout: 300000 }, async () => {
+    buildCoreForDocker();
+    const temp = await mkdtemp(join(repo, '.central-e2e-'));
+    const database = join(temp, 'web.db');
+    const suffix = randomUUID().slice(0, 7);
+    const bridge = `ce${suffix}`;
+    const subnet = `10.245.${170 + Math.floor(Math.random() * 50)}`;
+    const gateway = `${subnet}.1`;
+    const apiPort = await freePort();
+    const configPort = await freePort();
+    const proxyPort = await freePort();
+    const base = `http://127.0.0.1:${apiPort}`;
+    const nodes = ['a', 'b'].map((name, i) => ({ name, id: randomUUID(), ns: `ce-${suffix}-${name}`, ip: `${subnet}.${10 + i}`, config: join(temp, name) }));
+    let web, browser;
+    let bridgeCreated = false;
+    const namespaces = [];
+    const processes = [];
+    const execNs = (node, ...args) => docker('ip', 'netns', 'exec', node.ns, ...args);
+    const runProcess = (label, ...args) => {
+        const config = join(temp, label);
+        const child = spawn('docker', ['exec', 'rust', 'sh', '-c', 'echo $$ > "$1/core.pid"; shift; exec "$@"', label, config, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let output = '';
+        for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output = (output + chunk).slice(-12000); });
+        const process = { child, logs: () => output, config };
+        processes.push(process);
+        return process;
+    };
+    const startNode = node => runProcess(node.name, 'ip', 'netns', 'exec', node.ns, coreBinary,
+        '--config-server', node.enrollmentUrl, '--machine-id', node.id, '--config-dir', node.config, '--state-dir', node.config,
+        '--no-listener', '--no-tun', '--hostname', `e2e-${node.name}`, '--console-log-level', 'error');
+    const request = async (context, method, path, data, status = 200) => {
+        const response = await context.request.fetch(`/api/v1${path}`, { method, ...(data === undefined ? {} : { data }) });
+        const text = await response.text();
+        assert.equal(response.status(), status, `${method} ${path}: ${text}`);
+        return text ? JSON.parse(text) : undefined;
+    };
+    try {
+        for (const node of nodes) await mkdir(node.config);
+        for (const name of ['proxy', 'echo']) await mkdir(join(temp, name));
+        docker('ip', 'link', 'add', bridge, 'type', 'bridge'); bridgeCreated = true;
+        docker('ip', 'addr', 'add', `${gateway}/24`, 'dev', bridge);
+        docker('ip', 'link', 'set', bridge, 'up');
+        for (const node of nodes) {
+            docker('ip', 'netns', 'add', node.ns); namespaces.push(node.ns);
+            const veth = `v${suffix}${node.name}`;
+            docker('ip', 'link', 'add', veth, 'type', 'veth', 'peer', 'name', 'eth0', 'netns', node.ns);
+            docker('ip', 'link', 'set', veth, 'master', bridge);
+            docker('ip', 'link', 'set', veth, 'up');
+            execNs(node, 'ip', 'link', 'set', 'lo', 'up');
+            execNs(node, 'ip', 'addr', 'add', `${node.ip}/24`, 'dev', 'eth0');
+            execNs(node, 'ip', 'link', 'set', 'eth0', 'up');
+        }
+        const host = docker('sh', '-c', 'ip route').match(/default via ([\d.]+)/)?.[1];
+        assert.ok(host, 'Docker bridge gateway missing');
+        const proxyScript = join(temp, 'proxy.py');
+        await writeFile(proxyScript, `import socket,socketserver,threading\nclass H(socketserver.BaseRequestHandler):\n def handle(self):\n  remote=socket.create_connection(('${host}',${configPort}))\n  def copy(a,b):\n   try:\n    while True:\n     data=a.recv(65536)\n     if not data: break\n     b.sendall(data)\n   except OSError: pass\n   finally:\n    try: b.shutdown(socket.SHUT_WR)\n    except OSError: pass\n  t=threading.Thread(target=copy,args=(self.request,remote));t.start();copy(remote,self.request);t.join();remote.close()\nclass S(socketserver.ThreadingTCPServer):\n allow_reuse_address=True\n daemon_threads=True\nS(('${gateway}',${proxyPort}),H).serve_forever()\n`);
+        runProcess('proxy', 'python3', proxyScript);
+        web = startWeb(database, apiPort, configPort, gateway, proxyPort, true);
+        await waitFor(async () => (await fetch(`${base}/api_meta.js`)).ok, 'Web server');
+        seedUser(database);
+        browser = await chromium.launch({ headless: true });
+        const context = await browser.newContext({ baseURL: base });
+        await context.addInitScript(() => localStorage.setItem('lang', 'en'));
+        const page = await context.newPage();
+        await login(page);
+        for (const node of nodes) {
+            const key = await request(context, 'POST', '/enrollment-keys', { expires_in_seconds: 600, max_uses: 1, default_groups: [] });
+            node.enrollmentUrl = key.command.match(/-w '(tcp:\/\/[^']+)'$/)?.[1];
+            assert.ok(node.enrollmentUrl, 'missing setup URL');
+            const endpoint = new URL(node.enrollmentUrl);
+            assert.equal(endpoint.host, `${gateway}:${proxyPort}`);
+            const token = endpoint.pathname.slice(1);
+            assert.match(token, /^ets_[A-Za-z0-9_-]+$/);
+            node.process = startNode(node);
+            await waitFor(async () => (await api(context, '/devices')).devices.some(device => device.machine_id === node.id && device.status === 'pending'), `pending ${node.name}`);
+            await waitFor(async () => {
+                const response = await context.request.post(`/api/v1/devices/${node.id}/approve`, { data: { groups: [] } });
+                assert.ok([200, 409].includes(response.status()), await response.text());
+                return response.ok();
+            }, `approval ${node.name}`);
+            await waitFor(async () => (await api(context, '/machines')).machines.some(machine => sameMachineId(machine.info?.machine_id, node.id) && machine.online), `online ${node.name}`);
+            node.tokenFile = await waitFor(async () => (await readdir(node.config)).find(name => name.startsWith(`web-token-${node.id}-`)), `persisted token ${node.name}`);
+            node.token = await readFile(join(node.config, node.tokenFile), 'utf8');
+            assert.ok(node.token && node.token !== token, 'node token must replace setup key');
+        }
+        const network = await request(context, 'POST', '/networks', { settings: { display_name: 'Acceptance', network_name: `acceptance-${suffix}`, networking_method: 'Gateway', virtual_cidr: '10.88.99.0/24', secure_mode: true } });
+        const id = network.network_id;
+        const path = `/networks/${id}`;
+        await request(context, 'POST', `${path}/members`, { device_ids: nodes.map(node => node.id) }, 204);
+        await waitFor(async () => (await api(context, `${path}/members`)).members.filter(member => member.running).length === 2, 'managed members');
+        for (const node of nodes) await request(context, 'PUT', `${path}/members/${node.id}/config`, { config: { no_tun: false, disable_ipv6: true, multi_thread: false, dev_name: `et${node.name}`, listener_urls: ['tcp://0.0.0.0:11010'], disable_udp_hole_punching: true, disable_tcp_hole_punching: true, disable_upnp: true } });
+        const members = await waitFor(async () => {
+            const current = (await api(context, `${path}/members`)).members;
+            return current.length === 2 && current.every(member => member.running && member.runtime_virtual_ipv4) ? current : null;
+        }, 'member addresses', 45000);
+        for (const node of nodes) {
+            const member = members.find(item => item.device_id === node.id);
+            node.memberId = member.member_id;
+            node.vip = member.runtime_virtual_ipv4.split('/')[0];
+        }
+        const [a, b] = nodes;
+        const groups = [{ id: randomUUID(), name: 'developers', member_ids: [a.memberId] }, { id: randomUUID(), name: 'database', member_ids: [b.memberId] }];
+        await request(context, 'PUT', `${path}/groups`, { groups });
+        execNs(b, 'ip', 'addr', 'add', '198.18.240.1/24', 'dev', 'lo');
+        await request(context, 'PATCH', `${path}/members/${b.id}`, { proxy_cidrs: ['198.18.240.0/24'] });
+        await waitFor(async () => JSON.stringify(await nodeRpc(context, id, 'list_route', a.id)).includes('198.18.240.0/24'), 'subnet route', 45000);
+        assert.ok((await nodeRpc(context, id, 'list_route', a.id)).routes.some(route => route.hostname === 'e2e-b' || JSON.stringify(route.proxy_cidrs ?? []).includes('198.18.240.0/24')), 'target route missing before revocation');
+        const echoScript = join(temp, 'echo.py');
+        await writeFile(echoScript, `import socket,threading\ndef udp():\n s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.bind(('0.0.0.0',5432))\n while True:\n  d,a=s.recvfrom(1024);s.sendto(d,a)\ndef tcp(port):\n s=socket.socket();s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('0.0.0.0',port));s.listen()\n while True:\n  c,a=s.accept();c.sendall(c.recv(1024));c.close()\nfor p in [22,5432]: threading.Thread(target=tcp,args=(p,),daemon=True).start()\nthreading.Thread(target=udp,daemon=True).start()\nthreading.Event().wait()\n`);
+        runProcess('echo', 'ip', 'netns', 'exec', b.ns, 'python3', echoScript);
+        const probe = (host, protocol, port) => spawnSync('docker', ['exec', 'rust', 'ip', 'netns', 'exec', a.ns, 'python3', '-c', `import socket;s=socket.socket(socket.AF_INET,socket.${protocol === 'tcp' ? 'SOCK_STREAM' : 'SOCK_DGRAM'});s.settimeout(2);s.connect(('${host}',${port}));s.send(b'test');assert s.recv(1024)==b'test'`], { timeout: 5000 }).status === 0;
+        for (const [protocol, port] of [['tcp', 5432], ['tcp', 22], ['udp', 5432]]) await waitFor(async () => probe(b.vip, protocol, port), `baseline ${protocol}/${port}`, 45000);
+        await waitFor(async () => probe('198.18.240.1', 'tcp', 5432), 'baseline subnet traffic');
+        const groupRule = { id: 'developers-database', name: 'developers to database', enabled: true, action: 'allow', sources: [{ type: 'group', name: 'developers' }], destinations: [{ type: 'group', name: 'database' }], protocols: [{ protocol: 'tcp', ports: ['5432'], stateful: true }] };
+        const subnetRule = { ...groupRule, id: 'developers-subnet', name: 'developers to subnet', destinations: [{ type: 'subnet', member_id: b.memberId, cidrs: ['198.18.240.0/24'] }] };
+        const before = await api(context, `${path}/acl-policy`);
+        await request(context, 'PUT', `${path}/acl-policy`, { policy: { default_action: 'deny', rules: [groupRule, subnetRule] }, expected_revision: before.revision });
+        await waitFor(async () => probe(b.vip, 'tcp', 5432)
+            && !probe(b.vip, 'tcp', 22) && !probe(b.vip, 'udp', 5432)
+            && probe('198.18.240.1', 'tcp', 5432), 'group ACL and subnet forwarding enforcement');
+        const stats = await nodeRpc(context, id, 'get_acl_stats', b.id, 'api.instance.AclManageRpcService');
+        assert.ok(JSON.stringify(stats).includes('developers-database'), 'live ACL rule stats missing');
+        const topology = await waitFor(async () => {
+            const value = await api(context, `${path}/topology`);
+            return nodes.every(node => value.nodes.some(item => item.member_id === node.memberId && item.online)) && value.links.length ? value : null;
+        }, 'live topology');
+        assert.ok(topology.links.length);
+        const peers = await nodeRpc(context, id, 'list_peer', a.id);
+        assert.ok(peers.peer_infos?.length, 'live peers missing');
+        const snapshot = { network: await api(context, path), ipam: await api(context, `${path}/ipam`), policy: await api(context, `${path}/acl-policy`) };
+        for (const node of nodes) await stopCore(node.process, node.config);
+        await stopWeb(web);
+        web = startWeb(database, apiPort, configPort, gateway, proxyPort, true);
+        await waitFor(async () => (await fetch(`${base}/api_meta.js`)).ok, 'restarted Web');
+        await login(page);
+        for (const node of nodes) node.process = startNode(node);
+        await waitFor(async () => (await api(context, `${path}/members`)).members.filter(member => member.running).length === 2, 'restarted members', 45000);
+        assert.deepEqual(await api(context, path), snapshot.network);
+        assert.deepEqual(await api(context, `${path}/ipam`), snapshot.ipam);
+        assert.deepEqual(await api(context, `${path}/acl-policy`), snapshot.policy);
+        await waitFor(async () => probe(b.vip, 'tcp', 5432), 'policy after restart');
+        await request(context, 'POST', `/devices/${b.id}/revoke`, undefined, 204);
+        await waitFor(async () => !(await api(context, '/machines')).machines.some(machine => sameMachineId(machine.info?.machine_id, b.id) && machine.online), 'revoked session disconnected');
+        await waitFor(async () => !(await api(context, `${path}/topology`)).nodes.some(node => node.member_id === b.memberId && node.online), 'revoked topology');
+        await waitFor(async () => !(await nodeRpc(context, id, 'list_route', a.id)).routes?.some(route => route.hostname === 'e2e-b' || JSON.stringify(route.proxy_cidrs ?? []).includes('198.18.240.0/24')), 'revoked route removed');
+        await stopCore(b.process, b.config);
+        assert.equal(await readFile(join(b.config, b.tokenFile), 'utf8'), b.token, 'restart must use the revoked persisted token');
+        b.process = startNode(b);
+        await delay(6000);
+        assert.equal((await api(context, '/devices')).devices.find(device => device.machine_id === b.id)?.status, 'revoked');
+        assert.ok(!(await api(context, '/machines')).machines.some(machine => sameMachineId(machine.info?.machine_id, b.id) && machine.online), 'revoked persisted token reconnected');
+        assert.ok(!(await nodeRpc(context, id, 'list_route', a.id)).routes?.some(route => route.hostname === 'e2e-b' || JSON.stringify(route.proxy_cidrs ?? []).includes('198.18.240.0/24')), 'revoked route returned');
+    } catch (error) {
+        throw new Error(`${error.message}\nWeb logs:\n${web?.logs() ?? ''}\nProcess logs:\n${processes.map(process => process.logs()).join('\n')}`, { cause: error });
+    } finally {
+        await browser?.close();
+        for (const process of processes.reverse()) await stopCore(process, process.config);
+        if (web) await stopWeb(web);
+        for (const namespace of namespaces) { try { docker('ip', 'netns', 'del', namespace); } catch {} }
+        if (bridgeCreated) { try { docker('ip', 'link', 'del', bridge); } catch {} }
         await rm(temp, { recursive: true, force: true });
     }
 });

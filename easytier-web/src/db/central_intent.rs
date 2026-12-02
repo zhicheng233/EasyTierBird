@@ -54,7 +54,7 @@ struct PreparedCredential {
     reusable: bool,
 }
 
-struct PreparedIntent {
+pub(super) struct PreparedIntent {
     intent: CentralNetworkIntent,
     networking_method: &'static str,
     public_server_url: Option<String>,
@@ -73,7 +73,9 @@ fn sqlx_context(context: &str, error: sqlx::Error) -> CentralIntentError {
     CentralIntentError::Database(sea_orm::DbErr::Custom(format!("{context}: {error}")))
 }
 
-fn prepare_intent(intent: CentralNetworkIntent) -> Result<PreparedIntent, CentralIntentError> {
+pub(super) fn prepare_intent(
+    intent: CentralNetworkIntent,
+) -> Result<PreparedIntent, CentralIntentError> {
     let compiled = compile(&intent)?;
     let (networking_method, public_server_url, raw_peer_urls) = match &intent.mode {
         NetworkMode::PublicServer { url } => ("PublicServer", Some(url.clone()), Vec::new()),
@@ -308,6 +310,40 @@ impl Db {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sqlx_db_error)?;
+        let previous = load_intent(
+            &mut transaction,
+            prepared.intent.user_id,
+            prepared.intent.id,
+        )
+        .await?;
+        if let Some(previous) = previous {
+            for (changed, event) in [
+                (
+                    previous.groups != prepared.intent.groups,
+                    "network.groups.updated",
+                ),
+                (
+                    previous.acl_policy != prepared.intent.acl_policy,
+                    "network.policy.updated",
+                ),
+                (
+                    previous.virtual_cidr != prepared.intent.virtual_cidr,
+                    "network.ipam.updated",
+                ),
+            ] {
+                if changed {
+                    super::enrollment::audit(
+                        &mut transaction,
+                        prepared.intent.user_id,
+                        Some(prepared.intent.user_id),
+                        event,
+                        "network",
+                        &prepared.intent.id.to_string(),
+                    )
+                    .await?;
+                }
+            }
+        }
         let result = persist_intent(&mut transaction, &prepared).await;
         match result {
             Ok(result) => {
@@ -406,7 +442,7 @@ async fn remove_obsolete_member_configs(
     Ok(())
 }
 
-async fn persist_intent(
+pub(super) async fn persist_intent(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     prepared: &PreparedIntent,
 ) -> Result<(), CentralIntentError> {
@@ -416,8 +452,8 @@ async fn persist_intent(
         INSERT INTO networks (
             user_id, id, display_name, network_name, network_secret,
             networking_method, public_server_url, peer_urls, virtual_cidr,
-            secure_mode, acl_policy, create_time, update_time
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            secure_mode, acl_policy, acl_groups, transport_profile, create_time, update_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, id) DO UPDATE SET
             display_name = excluded.display_name,
             network_name = excluded.network_name,
@@ -428,6 +464,8 @@ async fn persist_intent(
             virtual_cidr = excluded.virtual_cidr,
             secure_mode = excluded.secure_mode,
             acl_policy = excluded.acl_policy,
+            acl_groups = excluded.acl_groups,
+            transport_profile = excluded.transport_profile,
             update_time = excluded.update_time
         "#,
     )
@@ -442,6 +480,14 @@ async fn persist_intent(
     .bind(&prepared.intent.virtual_cidr)
     .bind(prepared.intent.secure_mode)
     .bind(&prepared.acl_policy)
+    .bind(json(&prepared.intent.groups)?)
+    .bind(
+        serde_json::to_value(prepared.intent.transport_profile)
+            .map_err(|error| CentralIntentError::InvalidStoredData(error.to_string()))?
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
     .bind(now)
     .bind(now)
     .execute(&mut **transaction)
@@ -530,7 +576,7 @@ async fn persist_intent(
     Ok(())
 }
 
-async fn load_intent(
+pub(super) async fn load_intent(
     transaction: &mut sqlx::Transaction<'_, Sqlite>,
     user_id: UserIdInDb,
     network_id: Uuid,
@@ -545,11 +591,13 @@ async fn load_intent(
         Option<String>,
         bool,
         Option<String>,
+        String,
+        String,
     );
     let row: Option<NetworkRow> = sqlx::query_as(
         r#"
         SELECT display_name, network_name, network_secret, networking_method,
-            public_server_url, peer_urls, virtual_cidr, secure_mode, acl_policy
+            public_server_url, peer_urls, virtual_cidr, secure_mode, acl_policy, acl_groups, transport_profile
         FROM networks WHERE user_id = ? AND id = ?
         "#,
     )
@@ -568,6 +616,8 @@ async fn load_intent(
         virtual_cidr,
         secure_mode,
         acl_policy,
+        acl_groups,
+        transport_profile,
     )) = row
     else {
         return Ok(None);
@@ -719,6 +769,13 @@ async fn load_intent(
         members,
         credentials,
         acl_policy,
+        groups: serde_json::from_str(&acl_groups).map_err(|error| {
+            CentralIntentError::InvalidStoredData(format!("invalid ACL groups: {error}"))
+        })?,
+        transport_profile: serde_json::from_value(serde_json::Value::String(transport_profile))
+            .map_err(|error| {
+                CentralIntentError::InvalidStoredData(format!("invalid transport profile: {error}"))
+            })?,
     }))
 }
 
@@ -779,6 +836,8 @@ mod tests {
                 },
             }],
             acl_policy: None,
+            groups: Vec::new(),
+            transport_profile: Default::default(),
         }
     }
 

@@ -18,6 +18,7 @@ use rand::{RngCore as _, rngs::OsRng};
 use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _, QueryOrder as _};
 use uuid::Uuid;
 
+use super::model::{AclDestination, AclSource, NetworkGroupIntent, policy_revision};
 use super::model::{
     AclPolicy, CentralNetworkIntent, CredentialGrant, NetworkCredentialIntent, NetworkMemberIntent,
     NetworkMode, member_group_name,
@@ -80,6 +81,8 @@ pub struct NetworkSettings {
     pub virtual_cidr: Option<String>,
     #[serde(default)]
     pub secure_mode: bool,
+    #[serde(default)]
+    pub transport_profile: super::model::TransportProfile,
 }
 
 impl NetworkSettings {
@@ -108,6 +111,8 @@ pub struct AddMembersReq {
     pub device_ids: Vec<String>,
     #[serde(default)]
     pub temporary: bool,
+    #[serde(default)]
+    pub legacy_shared_secret: bool,
     pub ttl_seconds: Option<u32>,
 }
 
@@ -155,11 +160,13 @@ pub struct NetworkDetail {
     pub network_id: String,
     pub display_name: String,
     pub network_name: String,
+    #[serde(skip_serializing)]
     pub network_secret: String,
     pub networking_method: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub virtual_cidr: Option<String>,
     pub secure_mode: bool,
+    pub transport_profile: super::model::TransportProfile,
     pub public_server_url: Option<String>,
     pub peer_urls: Vec<String>,
     pub member_count: usize,
@@ -192,13 +199,99 @@ pub struct MembersView {
     pub temporary_peers: Vec<TemporaryPeerInfo>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GroupsView {
+    pub groups: Vec<NetworkGroupIntent>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PolicyView {
+    pub policy: AclPolicy,
+    pub groups: Vec<NetworkGroupIntent>,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PolicyUpdate {
+    pub policy: AclPolicy,
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IpamUpdate {
+    pub cidr: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IpamAllocation {
+    pub member_id: Uuid,
+    pub address: Option<String>,
+    pub source: &'static str,
+    pub status: &'static str,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IpamView {
+    pub cidr: Option<String>,
+    pub allocations: Vec<IpamAllocation>,
+    pub available_count: u64,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NetworkCredentialInfo {
     pub credential_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub credential_secret: String,
     pub expiry_unix: i64,
     pub reusable: bool,
     pub online_peers: Vec<TemporaryPeerInfo>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopologyNode {
+    pub member_id: String,
+    pub device_id: String,
+    pub hostname: Option<String>,
+    pub virtual_ipv4: Option<String>,
+    pub online: bool,
+    pub relay: Option<bool>,
+    pub runtime_available: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopologyLink {
+    pub source_member_id: String,
+    pub target_member_id: String,
+    pub kind: String,
+    pub transport: Option<String>,
+    pub latency_ms: Option<u64>,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    pub last_seen: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NetworkTopology {
+    pub revision: String,
+    pub generated_at: String,
+    pub nodes: Vec<TopologyNode>,
+    pub links: Vec<TopologyLink>,
+    pub gateway: TopologyGateway,
+    pub incomplete: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TopologyGateway {
+    pub configured: bool,
+    pub online: bool,
+    pub relay_data: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NetworkRelays {
+    pub gateway: Option<String>,
+    pub peer_urls: Vec<String>,
+    pub relay_data: bool,
 }
 
 #[derive(Clone)]
@@ -408,6 +501,8 @@ impl CentralNetworkService {
             members: Vec::new(),
             credentials: Vec::new(),
             acl_policy: None,
+            groups: Vec::new(),
+            transport_profile: settings.transport_profile,
         };
         let network_id = intent.id;
         self.persist(intent).await?;
@@ -429,6 +524,7 @@ impl CentralNetworkService {
             networking_method,
             virtual_cidr: intent.virtual_cidr,
             secure_mode: intent.secure_mode,
+            transport_profile: intent.transport_profile,
             public_server_url,
             peer_urls,
             member_count: intent.members.len(),
@@ -457,6 +553,7 @@ impl CentralNetworkService {
         }
         intent.virtual_cidr = request.settings.virtual_cidr;
         intent.secure_mode = request.settings.secure_mode;
+        intent.transport_profile = request.settings.transport_profile;
         if let Some(secret) = request.network_secret {
             intent.network_secret = secret;
         }
@@ -583,6 +680,14 @@ impl CentralNetworkService {
                 "device_ids must not be empty".into(),
             ));
         }
+        let credential_member = request.temporary
+            || (!request.legacy_shared_secret
+                && intent.secure_mode
+                && matches!(&intent.mode, NetworkMode::Gateway { .. })
+                && self.network_instances.is_some());
+        if !credential_member && !request.legacy_shared_secret {
+            return Err(CentralNetworkServiceError::Invalid("regular members require a secure managed gateway or explicit legacy_shared_secret compatibility".into()));
+        }
         if request.temporary && !intent.secure_mode {
             return Err(CentralNetworkServiceError::Invalid(
                 "temporary members require secure mode".into(),
@@ -600,7 +705,11 @@ impl CentralNetworkService {
             let device_id = Uuid::parse_str(&raw_device_id).map_err(|_| {
                 CentralNetworkServiceError::Invalid(format!("invalid device id: {raw_device_id}"))
             })?;
-            if self.db.get_device((user_id, device_id)).await?.is_none() {
+            if !self
+                .db
+                .device_can_join_central_network(user_id, device_id)
+                .await?
+            {
                 return Err(CentralNetworkServiceError::NotFound(raw_device_id));
             }
             if intent
@@ -613,12 +722,16 @@ impl CentralNetworkService {
                 )));
             }
             let member_id = Uuid::new_v4();
-            let credential_id = request.temporary.then(|| format!("member-{member_id}"));
+            let credential_id = credential_member.then(|| format!("member-{member_id}"));
             if let Some(credential_id) = credential_id.as_ref() {
                 intent.credentials.push(NetworkCredentialIntent {
                     id: credential_id.clone(),
                     secret: random_secret(),
-                    expiry_unix: chrono::Utc::now().timestamp() + i64::from(ttl),
+                    expiry_unix: if request.temporary {
+                        chrono::Utc::now().timestamp() + i64::from(ttl)
+                    } else {
+                        i64::MAX
+                    },
                     grant: CredentialGrant {
                         acl_groups: vec![member_group_name(member_id)],
                         allow_relay: false,
@@ -635,7 +748,7 @@ impl CentralNetworkService {
                 allocated_ipv4: None,
                 config_override: None,
                 credential_id,
-                acl_group_secret: (!request.temporary && intent.acl_policy.is_some())
+                acl_group_secret: (!credential_member && intent.acl_policy.is_some())
                     .then(random_secret),
             });
         }
@@ -693,10 +806,26 @@ impl CentralNetworkService {
     ) -> Result<NetworkConfig, CentralNetworkServiceError> {
         let intent = self.load(user_id, network_id).await?;
         let position = member_position(&intent, device_id)?;
-        Ok(intent.members[position]
+        let mut config = intent.members[position]
             .config_override
             .clone()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        config.network_secret = None;
+        config.credential_file = None;
+        config.managed_credentials.clear();
+        if let Some(secure_mode) = &mut config.secure_mode {
+            secure_mode.local_private_key = None;
+        }
+        if let Some(acl) = &mut config.acl
+            && let Some(v1) = &mut acl.acl_v1
+            && let Some(group) = &mut v1.group
+        {
+            group.declares.clear();
+        }
+        if let Some(portal) = &mut config.vpn_portal_config {
+            portal.wireguard_private_key = None;
+        }
+        Ok(config)
     }
 
     pub async fn set_member_config(
@@ -704,11 +833,40 @@ impl CentralNetworkService {
         user_id: UserIdInDb,
         network_id: Uuid,
         device_id: Uuid,
-        config: NetworkConfig,
+        mut config: NetworkConfig,
     ) -> Result<MemberInfo, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
         let mut intent = self.load(user_id, network_id).await?;
         let position = member_position(&intent, device_id)?;
+        if let Some(previous) = &intent.members[position].config_override {
+            if config.network_secret.is_none() {
+                config.network_secret = previous.network_secret.clone();
+            }
+            if config.credential_file.is_none() {
+                config.credential_file = previous.credential_file.clone();
+            }
+            if config.managed_credentials.is_empty() {
+                config.managed_credentials = previous.managed_credentials.clone();
+            }
+            if let (Some(current), Some(old)) = (&mut config.secure_mode, &previous.secure_mode)
+                && current.local_private_key.is_none()
+            {
+                current.local_private_key = old.local_private_key.clone();
+            }
+            if let (Some(current), Some(old)) =
+                (&mut config.vpn_portal_config, &previous.vpn_portal_config)
+                && current.wireguard_private_key.is_none()
+            {
+                current.wireguard_private_key = old.wireguard_private_key.clone();
+            }
+            if let (Some(current), Some(old)) = (&mut config.acl, &previous.acl)
+                && let (Some(current), Some(old)) = (&mut current.acl_v1, &old.acl_v1)
+                && let (Some(current), Some(old)) = (&mut current.group, &old.group)
+                && current.declares.is_empty()
+            {
+                current.declares = old.declares.clone();
+            }
+        }
         intent.members[position].config_override = Some(config);
         sync_member_credential_proxy_cidrs(&mut intent, position)?;
         self.persist(intent).await?;
@@ -728,6 +886,171 @@ impl CentralNetworkService {
         sync_member_credential_proxy_cidrs(&mut intent, position)?;
         self.persist(intent).await?;
         Ok(())
+    }
+
+    pub async fn get_ipam(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<IpamView, CentralNetworkServiceError> {
+        let intent = self.load(user_id, network_id).await?;
+        let compiled = super::compiler::compile(&intent)
+            .map_err(|error| CentralNetworkServiceError::Invalid(error.to_string()))?;
+        let allocations: Vec<_> = intent
+            .members
+            .iter()
+            .map(|member| {
+                let address = compiled
+                    .members
+                    .iter()
+                    .find(|item| item.member_id == member.id)
+                    .and_then(|item| item.network_config.virtual_ipv4.clone());
+                IpamAllocation {
+                    member_id: member.id,
+                    status: if address.is_some() {
+                        "assigned"
+                    } else {
+                        "unassigned"
+                    },
+                    source: if member.virtual_ipv4.is_some() {
+                        "explicit"
+                    } else {
+                        "allocated"
+                    },
+                    address,
+                }
+            })
+            .collect();
+        let total = intent
+            .virtual_cidr
+            .as_deref()
+            .and_then(|cidr| cidr.rsplit_once('/'))
+            .and_then(|(_, prefix)| prefix.parse::<u32>().ok())
+            .filter(|prefix| *prefix <= 32)
+            .map(|prefix| (1u64 << (32 - prefix)).saturating_sub(2))
+            .unwrap_or(0);
+        let used = allocations
+            .iter()
+            .filter(|item| item.address.is_some())
+            .count() as u64;
+        Ok(IpamView {
+            cidr: intent.virtual_cidr,
+            allocations,
+            available_count: total.saturating_sub(used),
+        })
+    }
+
+    pub async fn update_ipam(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+        request: IpamUpdate,
+    ) -> Result<IpamView, CentralNetworkServiceError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let mut intent = self.load(user_id, network_id).await?;
+        intent.virtual_cidr = request.cidr;
+        if let Err(error) = super::compiler::compile(&intent) {
+            return Err(match error {
+                super::compiler::CompileError::SubnetExhausted(_) => {
+                    CentralNetworkServiceError::Conflict(error.to_string())
+                }
+                _ => CentralNetworkServiceError::Invalid(error.to_string()),
+            });
+        }
+        self.persist(intent).await?;
+        self.get_ipam(user_id, network_id).await
+    }
+
+    pub async fn get_groups(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<GroupsView, CentralNetworkServiceError> {
+        Ok(GroupsView {
+            groups: self.load(user_id, network_id).await?.groups,
+        })
+    }
+
+    pub async fn update_groups(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+        groups: Vec<NetworkGroupIntent>,
+    ) -> Result<GroupsView, CentralNetworkServiceError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let mut intent = self.load(user_id, network_id).await?;
+        let removed: std::collections::HashSet<_> = intent
+            .groups
+            .iter()
+            .filter(|old| !groups.iter().any(|new| new.name == old.name))
+            .map(|group| group.name.clone())
+            .collect();
+        for credential in &mut intent.credentials {
+            credential
+                .grant
+                .acl_groups
+                .retain(|name| !removed.contains(name));
+        }
+        if let Some(policy) = &mut intent.acl_policy {
+            policy.rules.retain_mut(|rule| {
+                rule.sources.retain(|source| !matches!(source, AclSource::Group { name } if removed.contains(name)));
+                rule.destinations.retain(|destination| !matches!(destination, AclDestination::Group { name } if removed.contains(name)));
+                !rule.sources.is_empty() && !rule.destinations.is_empty()
+            });
+        }
+        intent.groups = groups.clone();
+        self.persist(intent).await?;
+        Ok(GroupsView { groups })
+    }
+
+    pub async fn policy_view(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<PolicyView, CentralNetworkServiceError> {
+        let intent = self.load(user_id, network_id).await?;
+        let policy = intent.acl_policy.unwrap_or_default();
+        let revision = policy_revision(&intent.groups, Some(&policy));
+        Ok(PolicyView {
+            policy,
+            groups: intent.groups,
+            revision,
+        })
+    }
+
+    pub async fn update_policy_view(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+        request: PolicyUpdate,
+    ) -> Result<PolicyView, CentralNetworkServiceError> {
+        let _mutation = self.mutation_lock.lock().await;
+        let mut intent = self.load(user_id, network_id).await?;
+        let current = intent.acl_policy.clone().unwrap_or_default();
+        let revision = policy_revision(&intent.groups, Some(&current));
+        if request
+            .expected_revision
+            .as_ref()
+            .is_some_and(|expected| expected != &revision)
+        {
+            return Err(CentralNetworkServiceError::Conflict(format!(
+                "policy revision conflict; current revision: {revision}"
+            )));
+        }
+        for member in &mut intent.members {
+            if member.credential_id.is_none() && member.acl_group_secret.is_none() {
+                member.acl_group_secret = Some(random_secret());
+            }
+        }
+        intent.acl_policy = Some(request.policy.clone());
+        let revision = policy_revision(&intent.groups, Some(&request.policy));
+        let view = PolicyView {
+            policy: request.policy,
+            groups: intent.groups.clone(),
+            revision,
+        };
+        self.persist(intent).await?;
+        Ok(view)
     }
 
     pub async fn update_acl_policy(
@@ -852,6 +1175,7 @@ impl CentralNetworkService {
         let mut result = Vec::with_capacity(intent.credentials.len());
         for credential in &intent.credentials {
             let mut info = Self::credential_info_from_intent(credential);
+            info.credential_secret.clear();
             info.online_peers = credential_peers(&temporary_peers, &credential.id);
             result.push(info);
         }
@@ -892,6 +1216,127 @@ impl CentralNetworkService {
         Ok(MembersView {
             members,
             temporary_peers,
+        })
+    }
+
+    /// Build an in-memory status projection. Missing sessions and RPC data are
+    /// deliberately represented as offline nodes rather than synthetic links.
+    pub async fn topology(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<NetworkTopology, CentralNetworkServiceError> {
+        use sha2::Digest as _;
+
+        let intent = self.load(user_id, network_id).await?;
+        let devices = self
+            .db
+            .list_devices(user_id)
+            .await?
+            .into_iter()
+            .map(|device| (device.machine_id.clone(), device))
+            .collect::<BTreeMap<_, _>>();
+        let mut lookups = Vec::with_capacity(intent.members.len());
+        for member in &intent.members {
+            let devices = &devices;
+            lookups.push(async move {
+                let device_id = Uuid::parse_str(&member.device_id).map_err(|_| {
+                    CentralNetworkServiceError::Database("invalid stored device id".into())
+                })?;
+                let online = self
+                    .client_manager
+                    .get_session_by_machine_id(user_id, &device_id)
+                    .is_some();
+                let response = if online {
+                    self.client_manager
+                        .handle_collect_network_info((user_id, device_id), Some(vec![network_id]))
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let device = devices.get(&member.device_id);
+                let node = TopologyNode {
+                    member_id: member.id.to_string(),
+                    device_id: member.device_id.clone(),
+                    hostname: member
+                        .hostname
+                        .clone()
+                        .or_else(|| device.map(|device| device.hostname.clone())),
+                    virtual_ipv4: member
+                        .virtual_ipv4
+                        .clone()
+                        .or_else(|| member.allocated_ipv4.clone()),
+                    online,
+                    relay: None,
+                    runtime_available: false,
+                };
+                Ok::<_, CentralNetworkServiceError>((node, response))
+            });
+        }
+        let observations = futures::stream::iter(lookups)
+            .buffered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let gateway_configured = matches!(intent.mode, NetworkMode::Gateway { .. });
+        let gateway_observation = if gateway_configured {
+            if let Some(instances) = self.network_instances.as_deref() {
+                instances.observe_network(user_id, network_id).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let gateway_online = gateway_observation.is_some();
+        let gateway_peer_ids = gateway_observation
+            .as_ref()
+            .map(|observation| {
+                observation
+                    .connections
+                    .iter()
+                    .map(|conn| conn.my_peer_id)
+                    .filter(|id| *id != 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (nodes, links, incomplete) =
+            project_topology(observations, network_id, &gateway_peer_ids);
+        let revision_bytes = serde_json::to_vec(&intent)
+            .map_err(|error| CentralNetworkServiceError::Database(error.to_string()))?;
+        Ok(NetworkTopology {
+            revision: format!("{:x}", sha2::Sha256::digest(revision_bytes)),
+            generated_at: chrono::Utc::now().to_rfc3339(),
+            nodes,
+            links,
+            gateway: TopologyGateway {
+                configured: gateway_configured,
+                online: gateway_online,
+                relay_data: gateway_configured
+                    && self
+                        .gateway_config()
+                        .is_some_and(|config| config.relay_data),
+            },
+            incomplete: incomplete || (gateway_configured && !gateway_online),
+        })
+    }
+
+    pub async fn relays(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+    ) -> Result<NetworkRelays, CentralNetworkServiceError> {
+        let intent = self.load(user_id, network_id).await?;
+        let (_, _, peer_urls) = mode_view(&intent.mode);
+        let config = if matches!(intent.mode, NetworkMode::Gateway { .. }) {
+            self.gateway_config()
+        } else {
+            None
+        };
+        Ok(NetworkRelays {
+            gateway: config.map(|config| config.peer_url.clone()),
+            peer_urls,
+            relay_data: config.is_some_and(|config| config.relay_data),
         })
     }
 
@@ -1046,7 +1491,7 @@ impl CentralNetworkService {
 
     // The intent is already committed. Publishing is retryable and must not make
     // an accepted business mutation appear to have rolled back.
-    async fn publish_user(&self, user_id: UserIdInDb) {
+    pub(crate) async fn publish_user(&self, user_id: UserIdInDb) {
         if let Err(error) = self.publish_user_configs(user_id).await {
             tracing::error!(user_id, %error, "central configs will be retried");
         }
@@ -1266,6 +1711,123 @@ fn random_secret() -> String {
     base64::engine::general_purpose::STANDARD.encode(secret)
 }
 
+fn project_topology(
+    observations: Vec<(TopologyNode, Option<CollectNetworkInfoResponse>)>,
+    network_id: Uuid,
+    gateway_peer_ids: &BTreeSet<u32>,
+) -> (Vec<TopologyNode>, Vec<TopologyLink>, bool) {
+    let network_key = network_id.to_string();
+    let mut nodes = Vec::with_capacity(observations.len());
+    let mut infos = Vec::with_capacity(observations.len());
+    let mut peer_members = BTreeMap::new();
+    let mut ambiguous = BTreeSet::new();
+    let mut incomplete = false;
+    for (mut node, response) in observations {
+        let info = response
+            .and_then(|response| response.info)
+            .and_then(|mut info| info.map.remove(&network_key));
+        if let Some(info) = info.as_ref().filter(|info| info.running) {
+            node.runtime_available = true;
+            if let Some(my_info) = &info.my_node_info {
+                if let Some(address) = &my_info.virtual_ipv4 {
+                    node.virtual_ipv4 = Some(address.to_string());
+                }
+                if my_info.peer_id != 0
+                    && peer_members
+                        .insert(my_info.peer_id, node.member_id.clone())
+                        .is_some()
+                {
+                    ambiguous.insert(my_info.peer_id);
+                }
+                if my_info.peer_id == 0 {
+                    incomplete = true;
+                }
+            } else {
+                incomplete = true;
+            }
+        } else if node.online {
+            incomplete = true;
+        }
+        nodes.push(node);
+        infos.push(info);
+    }
+    for peer_id in ambiguous {
+        peer_members.remove(&peer_id);
+        incomplete = true;
+    }
+    let mut links = Vec::new();
+    let mut relay_members = BTreeSet::new();
+    for (node, info) in nodes.iter().zip(infos.iter()) {
+        let Some(info) = info.as_ref().filter(|info| info.running) else {
+            continue;
+        };
+        let mut direct = BTreeSet::new();
+        for peer in &info.peers {
+            let Some(target) = peer_members.get(&peer.peer_id) else {
+                continue;
+            };
+            if target == &node.member_id {
+                continue;
+            }
+            for conn in peer.conns.iter().filter(|conn| !conn.is_closed) {
+                direct.insert(peer.peer_id);
+                links.push(TopologyLink {
+                    source_member_id: node.member_id.clone(),
+                    target_member_id: target.clone(),
+                    kind: "p2p".to_owned(),
+                    transport: conn
+                        .tunnel
+                        .as_ref()
+                        .map(|tunnel| tunnel.tunnel_type.clone())
+                        .filter(|value| !value.is_empty()),
+                    latency_ms: conn.stats.as_ref().and_then(|stats| {
+                        (stats.latency_us != 0).then_some(stats.latency_us / 1000)
+                    }),
+                    rx_bytes: conn.stats.as_ref().map(|stats| stats.rx_bytes),
+                    tx_bytes: conn.stats.as_ref().map(|stats| stats.tx_bytes),
+                    last_seen: None,
+                });
+            }
+        }
+        for route in &info.routes {
+            if direct.contains(&route.peer_id)
+                || route.next_hop_peer_id == 0
+                || route.next_hop_peer_id == route.peer_id
+            {
+                continue;
+            }
+            let Some(target) = peer_members.get(&route.peer_id) else {
+                continue;
+            };
+            if target == &node.member_id {
+                continue;
+            }
+            let gateway_relay = gateway_peer_ids.contains(&route.next_hop_peer_id);
+            if let Some(relay) = peer_members.get(&route.next_hop_peer_id) {
+                relay_members.insert(relay.clone());
+            } else if !gateway_relay {
+                incomplete = true;
+            }
+            links.push(TopologyLink {
+                source_member_id: node.member_id.clone(),
+                target_member_id: target.clone(),
+                kind: if gateway_relay { "relay" } else { "route" }.to_owned(),
+                transport: None,
+                latency_ms: None,
+                rx_bytes: None,
+                tx_bytes: None,
+                last_seen: None,
+            });
+        }
+    }
+    for node in &mut nodes {
+        if relay_members.contains(&node.member_id) {
+            node.relay = Some(true);
+        }
+    }
+    (nodes, links, incomplete)
+}
+
 fn member_runtime_fields(
     response: &CollectNetworkInfoResponse,
     network_id: Uuid,
@@ -1291,6 +1853,312 @@ mod tests {
 
     use super::*;
     use crate::{FeatureFlags, client_manager::HeartbeatPolicy, db::DeviceHeartbeatRecord};
+
+    #[test]
+    fn topology_joins_live_peer_ids_and_marks_missing_data() {
+        use easytier::proto::api::instance::{PeerConnInfo, PeerConnStats, PeerInfo};
+        let network_id = Uuid::new_v4();
+        let node = |id: &str| TopologyNode {
+            member_id: id.to_owned(),
+            device_id: id.to_owned(),
+            hostname: None,
+            virtual_ipv4: None,
+            online: true,
+            relay: None,
+            runtime_available: false,
+        };
+        let response = |peer_id, peers| CollectNetworkInfoResponse {
+            info: Some(NetworkInstanceRunningInfoMap {
+                map: std::collections::BTreeMap::from([(
+                    network_id.to_string(),
+                    NetworkInstanceRunningInfo {
+                        running: true,
+                        my_node_info: Some(MyNodeInfo {
+                            peer_id,
+                            ..Default::default()
+                        }),
+                        peers,
+                        ..Default::default()
+                    },
+                )]),
+            }),
+        };
+        let peers = vec![PeerInfo {
+            peer_id: 2,
+            conns: vec![PeerConnInfo {
+                peer_id: 2,
+                stats: Some(PeerConnStats {
+                    latency_us: 3500,
+                    rx_bytes: 7,
+                    tx_bytes: 9,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let (nodes, links, incomplete) = project_topology(
+            vec![
+                (node("a"), Some(response(1, peers))),
+                (node("b"), Some(response(2, vec![]))),
+                (node("c"), None),
+            ],
+            network_id,
+            &BTreeSet::new(),
+        );
+        assert!(incomplete);
+        assert!(nodes[0].runtime_available);
+        assert!(!nodes[2].runtime_available);
+        assert_eq!(nodes[0].relay, None);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target_member_id, "b");
+        assert_eq!(links[0].latency_ms, Some(3));
+        assert_eq!(links[0].rx_bytes, Some(7));
+    }
+
+    #[test]
+    fn topology_distinguishes_gateway_and_member_routes() {
+        use easytier::proto::api::instance::Route;
+        let network_id = Uuid::new_v4();
+        let node = |id: &str| TopologyNode {
+            member_id: id.into(),
+            device_id: id.into(),
+            hostname: None,
+            virtual_ipv4: None,
+            online: true,
+            relay: None,
+            runtime_available: false,
+        };
+        let response = |peer_id, routes| CollectNetworkInfoResponse {
+            info: Some(NetworkInstanceRunningInfoMap {
+                map: BTreeMap::from([(
+                    network_id.to_string(),
+                    NetworkInstanceRunningInfo {
+                        running: true,
+                        my_node_info: Some(MyNodeInfo {
+                            peer_id,
+                            ..Default::default()
+                        }),
+                        routes,
+                        ..Default::default()
+                    },
+                )]),
+            }),
+        };
+        let (nodes, links, incomplete) = project_topology(
+            vec![
+                (
+                    node("a"),
+                    Some(response(
+                        1,
+                        vec![
+                            Route {
+                                peer_id: 2,
+                                next_hop_peer_id: 99,
+                                ..Default::default()
+                            },
+                            Route {
+                                peer_id: 3,
+                                next_hop_peer_id: 2,
+                                ..Default::default()
+                            },
+                        ],
+                    )),
+                ),
+                (node("b"), Some(response(2, vec![]))),
+                (node("c"), Some(response(3, vec![]))),
+            ],
+            network_id,
+            &BTreeSet::from([99]),
+        );
+        assert!(!incomplete);
+        assert_eq!(nodes[1].relay, Some(true));
+        assert_eq!(links[0].kind, "relay");
+        assert_eq!(links[1].kind, "route");
+        assert!(links.iter().all(|link| link.transport.is_none()
+            && link.latency_ms.is_none()
+            && link.rx_bytes.is_none()
+            && link.tx_bytes.is_none()));
+    }
+
+    #[tokio::test]
+    async fn ipam_persists_allocations_and_rejects_exhaustion_atomically() {
+        let (service, user, _) = service().await;
+        let mut settings = standalone_settings();
+        settings.virtual_cidr = Some("10.88.0.0/29".into());
+        let network = service.create_network(user, settings, None).await.unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        let devices = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for device in devices {
+            register_device(&service, user, device).await;
+        }
+        service
+            .add_members(
+                user,
+                network_id,
+                AddMembersReq {
+                    device_ids: devices.iter().map(ToString::to_string).collect(),
+                    temporary: false,
+                    legacy_shared_secret: true,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+        let before = service.get_ipam(user, network_id).await.unwrap();
+        assert_eq!(before.available_count, 3);
+        assert!(
+            service
+                .load(user, network_id)
+                .await
+                .unwrap()
+                .members
+                .iter()
+                .all(|member| member.allocated_ipv4.is_some())
+        );
+        for prefix in [30, 31, 32] {
+            assert!(matches!(
+                service
+                    .update_ipam(
+                        user,
+                        network_id,
+                        IpamUpdate {
+                            cidr: Some(format!("10.88.0.0/{prefix}")),
+                        }
+                    )
+                    .await,
+                Err(CentralNetworkServiceError::Conflict(_))
+            ));
+        }
+        let after = service.get_ipam(user, network_id).await.unwrap();
+        assert_eq!(after.cidr, before.cidr);
+        assert_eq!(after.available_count, before.available_count);
+        assert_eq!(
+            after
+                .allocations
+                .iter()
+                .map(|item| (&item.member_id, &item.address))
+                .collect::<Vec<_>>(),
+            before
+                .allocations
+                .iter()
+                .map(|item| (&item.member_id, &item.address))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn group_removal_cleans_policy_and_audits_transactionally() {
+        let (service, user, _) = service().await;
+        let device = Uuid::new_v4();
+        register_device(&service, user, device).await;
+        let network = service
+            .create_network(user, standalone_settings(), None)
+            .await
+            .unwrap();
+        let network_id = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user,
+                network_id,
+                AddMembersReq {
+                    device_ids: vec![device.to_string()],
+                    temporary: true,
+                    legacy_shared_secret: true,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+        let member = service.load(user, network_id).await.unwrap().members[0].id;
+        let group = NetworkGroupIntent {
+            id: Uuid::new_v4(),
+            name: "developers".into(),
+            member_ids: vec![member],
+        };
+        service
+            .update_groups(user, network_id, vec![group.clone()])
+            .await
+            .unwrap();
+        let mut intent = service.load(user, network_id).await.unwrap();
+        intent.credentials[0]
+            .grant
+            .acl_groups
+            .push(group.name.clone());
+        service.persist(intent).await.unwrap();
+        service
+            .update_acl_policy(
+                user,
+                network_id,
+                AclPolicy {
+                    default_action: Default::default(),
+                    rules: vec![super::super::model::AclRule {
+                        id: "rule".into(),
+                        name: "rule".into(),
+                        enabled: true,
+                        action: Default::default(),
+                        sources: vec![AclSource::Group {
+                            name: group.name.clone(),
+                        }],
+                        destinations: vec![AclDestination::All],
+                        protocols: vec![super::super::model::AclProtocolTarget {
+                            protocol: super::super::model::AclProtocol::Any,
+                            ports: vec![],
+                            stateful: false,
+                        }],
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type = 'network.groups.updated'",
+        )
+        .fetch_one(&service.db.inner())
+        .await
+        .unwrap();
+        let invalid = NetworkGroupIntent {
+            id: Uuid::new_v4(),
+            name: "invalid".into(),
+            member_ids: vec![Uuid::new_v4()],
+        };
+        assert!(
+            service
+                .update_groups(user, network_id, vec![invalid])
+                .await
+                .is_err()
+        );
+        let after_failure: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type = 'network.groups.updated'",
+        )
+        .fetch_one(&service.db.inner())
+        .await
+        .unwrap();
+        assert_eq!(after_failure, before);
+        assert_eq!(
+            service.get_groups(user, network_id).await.unwrap().groups,
+            vec![group]
+        );
+        service
+            .update_groups(user, network_id, vec![])
+            .await
+            .unwrap();
+        let saved = service.load(user, network_id).await.unwrap();
+        assert!(saved.acl_policy.unwrap().rules.is_empty());
+        assert!(saved.credentials.iter().all(|credential| {
+            !credential
+                .grant
+                .acl_groups
+                .contains(&"developers".to_owned())
+        }));
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_events WHERE event_type = 'network.groups.updated'",
+        )
+        .fetch_one(&service.db.inner())
+        .await
+        .unwrap();
+        assert_eq!(after, before + 1);
+    }
 
     #[test]
     fn member_runtime_fields_use_exact_uuid_and_normalize_values() {
@@ -1565,6 +2433,7 @@ mod tests {
             peer_urls: Vec::new(),
             virtual_cidr: Some("10.88.0.0/24".to_owned()),
             secure_mode: true,
+            transport_profile: Default::default(),
         }
     }
 
@@ -1706,6 +2575,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: devices.iter().map(ToString::to_string).collect(),
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -1804,6 +2674,7 @@ mod tests {
                     AddMembersReq {
                         device_ids: vec![device.to_string()],
                         temporary: false,
+                        legacy_shared_secret: true,
                         ttl_seconds: None,
                     },
                 )
@@ -1869,6 +2740,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: devices.iter().map(ToString::to_string).collect(),
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2017,7 +2889,7 @@ mod tests {
         let user_id = db.auto_create_user("delete-owner").await.unwrap().id;
         let webhook = crate::webhook::WebhookConfig::new(None, None, None, None, None)
             .with_handler(Arc::new(
-                crate::central_network::device_auth::DeviceAuth::new(db.clone(), false),
+                crate::central_network::device_auth::DeviceAuth::new(db.clone(), false, true),
             ));
         let mut manager = ClientManager::new(
             db.clone(),
@@ -2048,6 +2920,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2103,6 +2976,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![replacement.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2136,6 +3010,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2156,6 +3031,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2176,6 +3052,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2275,6 +3152,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2370,6 +3248,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![permanent_device.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2390,6 +3269,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![temporary_device.to_string()],
                     temporary: true,
+                    legacy_shared_secret: true,
                     ttl_seconds: Some(300),
                 },
             )
@@ -2445,6 +3325,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
+                    legacy_shared_secret: true,
                     ttl_seconds: Some(300),
                 },
             )
@@ -2537,6 +3418,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: false,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2620,6 +3502,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2663,6 +3546,7 @@ mod tests {
                     AddMembersReq {
                         device_ids: vec![valid_device.to_string(), Uuid::new_v4().to_string()],
                         temporary: false,
+                        legacy_shared_secret: true,
                         ttl_seconds: None,
                     },
                 )
@@ -2703,6 +3587,7 @@ mod tests {
                         AddMembersReq {
                             device_ids: vec![first_device.to_string()],
                             temporary: false,
+                            legacy_shared_secret: true,
                             ttl_seconds: None,
                         },
                     )
@@ -2719,6 +3604,7 @@ mod tests {
                         AddMembersReq {
                             device_ids: vec![second_device.to_string()],
                             temporary: false,
+                            legacy_shared_secret: true,
                             ttl_seconds: None,
                         },
                     )
@@ -2754,6 +3640,7 @@ mod tests {
                 AddMembersReq {
                     device_ids: vec![device_id.to_string()],
                     temporary: true,
+                    legacy_shared_secret: true,
                     ttl_seconds: None,
                 },
             )
@@ -2968,6 +3855,7 @@ mod tests {
                     AddMembersReq {
                         device_ids: vec![device_id.to_string()],
                         temporary: false,
+                        legacy_shared_secret: true,
                         ttl_seconds: None,
                     },
                 )
@@ -3097,6 +3985,7 @@ mod tests {
                     AddMembersReq {
                         device_ids: vec![device_id.to_string()],
                         temporary: is_temporary,
+                        legacy_shared_secret: true,
                         ttl_seconds: None,
                     },
                 )

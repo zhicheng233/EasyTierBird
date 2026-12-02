@@ -12,13 +12,15 @@ use crate::{
 pub struct DeviceAuth {
     db: Db,
     allow_auto_create_user: bool,
+    allow_legacy: bool,
 }
 
 impl DeviceAuth {
-    pub fn new(db: Db, allow_auto_create_user: bool) -> Self {
+    pub fn new(db: Db, allow_auto_create_user: bool, allow_legacy: bool) -> Self {
         Self {
             db,
             allow_auto_create_user,
+            allow_legacy,
         }
     }
 }
@@ -34,10 +36,48 @@ impl WebhookHandler for DeviceAuth {
             pre_approved: false,
             binding_version: 0,
             config_revision: String::new(),
+            ..Default::default()
         };
         let Ok(machine_id) = Uuid::parse_str(&request.machine_id) else {
             return Ok(response);
         };
+        if Db::is_enrollment_token(&request.token) {
+            let record = DeviceHeartbeatRecord {
+                user_id: 0,
+                machine_id,
+                hostname: request.hostname.clone(),
+                easytier_version: request.version.clone(),
+                device_os: serde_json::to_string(&DeviceOsInfo {
+                    os_type: request.os_type.clone().unwrap_or_default(),
+                    version: request.os_version.clone().unwrap_or_default(),
+                    distribution: request.os_distribution.clone().unwrap_or_default(),
+                })?,
+                client_url: String::new(),
+            };
+            let Some(auth) = self
+                .db
+                .authenticate_enrollment(&record, &request.token)
+                .await?
+            else {
+                return Ok(response);
+            };
+            response.valid = true;
+            response.pre_approved = !auth.pending;
+            response.enrollment_pending = auth.pending;
+            response.assigned_node_token = auth.assigned_node_token;
+            response.user_id = Some(auth.user_id);
+            if !auth.pending {
+                response.config_revision = self
+                    .db
+                    .get_managed_config_revision((auth.user_id, machine_id))
+                    .await?
+                    .unwrap_or_default();
+            }
+            return Ok(response);
+        }
+        if !self.allow_legacy {
+            return Ok(response);
+        }
         let user_id = match self.db.get_user_id_by_token(&request.token).await? {
             Some(user_id) => user_id,
             None if self.allow_auto_create_user => {
@@ -62,8 +102,9 @@ impl WebhookHandler for DeviceAuth {
             .await?
             .map(|device| device.client_url)
             .unwrap_or_default();
-        self.db
-            .upsert_device_heartbeat(DeviceHeartbeatRecord {
+        if !self
+            .db
+            .upsert_legacy_device_heartbeat(DeviceHeartbeatRecord {
                 user_id,
                 machine_id,
                 hostname: request.hostname.clone(),
@@ -75,7 +116,10 @@ impl WebhookHandler for DeviceAuth {
                 })?,
                 client_url,
             })
-            .await?;
+            .await?
+        {
+            return Ok(response);
+        }
         response.valid = true;
         response.pre_approved = true;
         response.config_revision = self
@@ -122,7 +166,7 @@ mod tests {
 
     async fn start_config_server(db: Db) -> (ClientManager, url::Url) {
         let webhook = WebhookConfig::new(None, None, None, None, None)
-            .with_handler(Arc::new(DeviceAuth::new(db.clone(), false)));
+            .with_handler(Arc::new(DeviceAuth::new(db.clone(), false, true)));
         let mut manager = ClientManager::new(
             db,
             None,
@@ -267,16 +311,36 @@ mod tests {
             failed_instance_ids: Vec::new(),
         }
     }
+    #[tokio::test]
+    async fn legacy_authentication_requires_explicit_opt_in() {
+        let db = Db::memory_db().await;
+        db.auto_create_user("owner").await.unwrap();
+        let req = request("owner", Uuid::new_v4());
+        assert!(
+            !DeviceAuth::new(db.clone(), false, false)
+                .validate_token(&req)
+                .await
+                .unwrap()
+                .valid
+        );
+        assert!(
+            DeviceAuth::new(db, false, true)
+                .validate_token(&req)
+                .await
+                .unwrap()
+                .valid
+        );
+    }
 
     #[tokio::test]
     async fn unknown_token_requires_auto_creation_and_a_valid_machine_id() {
         let db = Db::memory_db().await;
         let mut req = request("new-user", Uuid::new_v4());
-        let auth = DeviceAuth::new(db.clone(), false);
+        let auth = DeviceAuth::new(db.clone(), false, true);
         assert!(!auth.validate_token(&req).await.unwrap().valid);
         assert!(db.get_user_id_by_token(&req.token).await.unwrap().is_none());
 
-        let auth = DeviceAuth::new(db.clone(), true);
+        let auth = DeviceAuth::new(db.clone(), true, true);
         let machine_id = req.machine_id.clone();
         req.machine_id = "invalid".to_owned();
         assert!(!auth.validate_token(&req).await.unwrap().valid);
@@ -286,7 +350,7 @@ mod tests {
         let user_id = db.get_user_id_by_token(&req.token).await.unwrap().unwrap();
         assert_eq!(db.list_devices(user_id).await.unwrap().len(), 1);
         assert!(
-            DeviceAuth::new(db, false)
+            DeviceAuth::new(db, false, true)
                 .validate_token(&req)
                 .await
                 .unwrap()
@@ -300,7 +364,7 @@ mod tests {
         let user_id = db.auto_create_user("owner").await.unwrap().id;
         let machine_id = Uuid::new_v4();
         let device = (user_id, machine_id);
-        let auth = DeviceAuth::new(db.clone(), false);
+        let auth = DeviceAuth::new(db.clone(), false, true);
         let mut req = request("owner", machine_id);
         let response = auth.validate_token(&req).await.unwrap();
         assert!(response.valid && response.pre_approved);
@@ -346,7 +410,7 @@ mod tests {
         let user_id = db.auto_create_user("owner").await.unwrap().id;
         let machine_id = Uuid::new_v4();
         let device = (user_id, machine_id);
-        let auth = DeviceAuth::new(db.clone(), false);
+        let auth = DeviceAuth::new(db.clone(), false, true);
         let mut req = request("owner", machine_id);
         assert!(auth.validate_token(&req).await.unwrap().valid);
         assert!(
@@ -381,7 +445,7 @@ mod tests {
         let user_a = db.auto_create_user("tenant-a").await.unwrap().id;
         let user_b = db.auto_create_user("tenant-b").await.unwrap().id;
         let machine_id = Uuid::new_v4();
-        let auth = DeviceAuth::new(db.clone(), false);
+        let auth = DeviceAuth::new(db.clone(), false, true);
         let req_a = request("tenant-a", machine_id);
         assert!(auth.validate_token(&req_a).await.unwrap().valid);
         db.delete_device_with_optional_block((user_a, machine_id), true)

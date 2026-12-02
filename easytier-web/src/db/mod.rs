@@ -1,6 +1,7 @@
 // sea-orm-cli generate entity -u sqlite:./et.db -o easytier-web/src/db/entity/ --with-serde both --with-copy-enums
 mod central_intent;
 mod devices;
+mod enrollment;
 #[allow(unused_imports)]
 pub mod entity;
 
@@ -233,6 +234,7 @@ pub struct Db {
     db_path: String,
     db: SqlitePool,
     orm_db: DatabaseConnection,
+    pub(crate) enrollment_session_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Db {
@@ -245,6 +247,7 @@ impl Db {
             db_path: db_path.to_string(),
             db,
             orm_db,
+            enrollment_session_lock: Default::default(),
         })
     }
 
@@ -342,7 +345,8 @@ impl Db {
             .await
     }
 
-    // TODO: currently we don't have a token system, so we just use the user name as token
+    // Compatibility lookup for legacy and external-console username tokens.
+    // Central enrollment credentials are authenticated separately in db::enrollment.
     pub async fn get_user_id_by_token<T: ToString>(
         &self,
         token: T,

@@ -116,6 +116,50 @@ fn dot_path_to_json_pointer(dot_path: &str) -> String {
     pointer
 }
 
+fn claim_pointer(claim: &str) -> String {
+    if claim.starts_with('/') {
+        claim.to_owned()
+    } else {
+        dot_path_to_json_pointer(claim)
+    }
+}
+
+fn claim_groups(claims: &serde_json::Value, claim: &str) -> Vec<String> {
+    match claims.pointer(&claim_pointer(claim)) {
+        Some(serde_json::Value::String(group)) if !group.is_empty() => vec![group.clone()],
+        Some(serde_json::Value::Array(groups)) => groups
+            .iter()
+            .filter_map(|group| group.as_str())
+            .filter(|group| !group.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_oidc_url(value: &str, allow_insecure_localhost: bool) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(value)?;
+    let local = matches!(
+        url.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
+    if url.scheme() != "https" && !(allow_insecure_localhost && local && url.scheme() == "http") {
+        anyhow::bail!(
+            "OIDC URLs must use HTTPS (HTTP requires --oidc-allow-insecure-localhost and a loopback host)"
+        );
+    }
+    Ok(())
+}
+
+fn groups_allowed(claims: &serde_json::Value, claim: &str, allowed: &[String]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    claim_groups(claims, claim)
+        .iter()
+        .any(|group| allowed.contains(group))
+}
+
 /// Timing-safe string comparison via constant-time equality check.
 /// Prevents timing side-channel attacks on CSRF token verification.
 fn timing_safe_eq(a: &str, b: &str) -> bool {
@@ -127,17 +171,23 @@ fn timing_safe_eq(a: &str, b: &str) -> bool {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct OidcOptions {
-    #[arg(long, help = t!("cli.oidc_issuer_url").to_string())]
+    #[arg(long, env = "OIDC_ISSUER_URL", help = t!("cli.oidc_issuer_url").to_string())]
     pub oidc_issuer_url: Option<String>,
 
-    #[arg(long, help = t!("cli.oidc_client_id").to_string())]
+    #[arg(long, env = "OIDC_CLIENT_ID", help = t!("cli.oidc_client_id").to_string())]
     pub oidc_client_id: Option<String>,
 
     #[arg(long, env = "OIDC_CLIENT_SECRET", help = t!("cli.oidc_client_secret").to_string())]
     pub oidc_client_secret: Option<String>,
 
-    #[arg(long, default_value = "preferred_username", help = t!("cli.oidc_username_claim").to_string())]
+    #[arg(long, env = "OIDC_USERNAME_CLAIM", default_value = "preferred_username", help = t!("cli.oidc_username_claim").to_string())]
     pub oidc_username_claim: String,
+
+    #[arg(long, env = "OIDC_GROUPS_CLAIM", default_value = "groups")]
+    pub oidc_groups_claim: String,
+
+    #[arg(long, env = "OIDC_ALLOWED_GROUPS", value_delimiter = ',')]
+    pub oidc_allowed_groups: Vec<String>,
 
     #[arg(
         long,
@@ -155,14 +205,17 @@ pub struct OidcOptions {
     )]
     pub oidc_extra_audiences: Vec<String>,
 
-    #[arg(long, help = t!("cli.oidc_redirect_url").to_string())]
+    #[arg(long, env = "OIDC_REDIRECT_URL", help = t!("cli.oidc_redirect_url").to_string())]
     pub oidc_redirect_url: Option<String>,
 
     #[arg(long, default_value = "false", help = t!("cli.oidc_disable_pkce").to_string())]
     pub oidc_disable_pkce: bool,
 
-    #[arg(long, help = t!("cli.oidc_frontend_base_url").to_string())]
+    #[arg(long, env = "OIDC_FRONTEND_BASE_URL", help = t!("cli.oidc_frontend_base_url").to_string())]
     pub oidc_frontend_base_url: Option<String>,
+
+    #[arg(long, env = "OIDC_ALLOW_INSECURE_LOCALHOST", default_value_t = false)]
+    pub oidc_allow_insecure_localhost: bool,
 }
 
 impl OidcOptions {
@@ -173,8 +226,11 @@ impl OidcOptions {
             || self.oidc_redirect_url.is_some()
             || self.oidc_frontend_base_url.is_some()
             || self.oidc_username_claim != "preferred_username"
+            || self.oidc_groups_claim != "groups"
+            || !self.oidc_allowed_groups.is_empty()
             || self.oidc_scopes != DEFAULT_OIDC_SCOPES
             || !self.oidc_extra_audiences.is_empty()
+            || self.oidc_allow_insecure_localhost
             || self.oidc_disable_pkce
     }
 }
@@ -187,6 +243,8 @@ pub struct OidcConfig {
     pub client_secret: Option<String>,
     pub redirect_url: Option<RedirectUrl>,
     pub username_claim: String,
+    pub groups_claim: String,
+    pub allowed_groups: Vec<String>,
     pub scopes: Vec<String>,
     extra_audiences: Vec<String>,
     pub pkce_enabled: bool,
@@ -204,6 +262,8 @@ impl OidcConfig {
             client_secret: None,
             redirect_url: None,
             username_claim: "preferred_username".to_string(),
+            groups_claim: "groups".to_string(),
+            allowed_groups: Vec::new(),
             scopes: DEFAULT_OIDC_SCOPES
                 .iter()
                 .map(|scope| scope.to_string())
@@ -222,11 +282,14 @@ impl OidcConfig {
             oidc_client_id,
             oidc_client_secret,
             oidc_username_claim,
+            oidc_groups_claim,
+            oidc_allowed_groups,
             oidc_scopes,
             oidc_extra_audiences,
             oidc_redirect_url,
             oidc_disable_pkce,
             oidc_frontend_base_url,
+            oidc_allow_insecure_localhost,
         } = opts;
 
         if oidc_issuer_url.is_none() || oidc_client_id.is_none() || oidc_redirect_url.is_none() {
@@ -236,6 +299,20 @@ impl OidcConfig {
         }
         if oidc_username_claim.trim().is_empty() {
             return Err(anyhow::anyhow!("--oidc-username-claim cannot be empty"));
+        }
+        if oidc_groups_claim.trim().is_empty() {
+            return Err(anyhow::anyhow!("--oidc-groups-claim cannot be empty"));
+        }
+        validate_oidc_url(
+            oidc_issuer_url.as_deref().unwrap(),
+            oidc_allow_insecure_localhost,
+        )?;
+        validate_oidc_url(
+            oidc_redirect_url.as_deref().unwrap(),
+            oidc_allow_insecure_localhost,
+        )?;
+        if let Some(frontend) = &oidc_frontend_base_url {
+            validate_oidc_url(frontend, oidc_allow_insecure_localhost)?;
         }
         // OIDC configuration can also be created outside the web entry point.
         easytier::utils::init_crypto_provider();
@@ -281,6 +358,8 @@ impl OidcConfig {
             client_secret,
             redirect_url: Some(redirect_url),
             username_claim: oidc_username_claim,
+            groups_claim: oidc_groups_claim,
+            allowed_groups: oidc_allowed_groups,
             scopes: normalize_oidc_scopes(&oidc_scopes),
             extra_audiences: oidc_extra_audiences,
             pkce_enabled: !oidc_disable_pkce,
@@ -664,7 +743,7 @@ mod route {
             }
         };
 
-        let pointer = super::dot_path_to_json_pointer(&oidc.username_claim);
+        let pointer = super::claim_pointer(&oidc.username_claim);
         let username: Option<String> = claims_json
             .pointer(&pointer)
             .and_then(|v| v.as_str())
@@ -685,9 +764,21 @@ mod route {
             }
         };
 
+        if !super::groups_allowed(&claims_json, &oidc.groups_claim, &oidc.allowed_groups) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(other_error("OIDC group not allowed")),
+            )
+                .into_response();
+        }
+
         let user = match auth_session
             .backend
-            .find_or_create_oidc_user(&username)
+            .find_or_create_oidc_user(
+                claims.issuer().as_str(),
+                claims.subject().as_str(),
+                &username,
+            )
             .await
         {
             Ok(u) => u,
@@ -700,6 +791,20 @@ mod route {
                     .into_response();
             }
         };
+
+        let groups = super::claim_groups(&claims_json, &oidc.groups_claim);
+        if let Err(e) = auth_session
+            .backend
+            .sync_oidc_groups(user.db_user.id, &groups)
+            .await
+        {
+            tracing::error!("Failed to sync OIDC groups: {:?}", e);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(other_error("Failed to provision user account")),
+            )
+                .into_response();
+        }
 
         if let Err(e) = auth_session.login(&user).await {
             tracing::error!("Failed to login user via OIDC: {:?}", e);
@@ -724,6 +829,54 @@ mod route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_allow_list_fails_closed_for_missing_and_unmatched_claims() {
+        let allowed = vec!["staff".to_string()];
+        assert!(groups_allowed(
+            &serde_json::json!({"realm": {"groups": ["guest", "staff"]}}),
+            "realm.groups",
+            &allowed
+        ));
+        assert!(groups_allowed(
+            &serde_json::json!({"groups": "staff"}),
+            "groups",
+            &allowed
+        ));
+        assert!(!groups_allowed(
+            &serde_json::json!({"groups": ["guest"]}),
+            "groups",
+            &allowed
+        ));
+        assert!(!groups_allowed(&serde_json::json!({}), "groups", &allowed));
+        assert!(!groups_allowed(
+            &serde_json::json!({"groups": [null, 1, ""]}),
+            "groups",
+            &allowed
+        ));
+        assert!(!groups_allowed(
+            &serde_json::json!({"groups": "Staff"}),
+            "groups",
+            &allowed
+        ));
+        assert!(groups_allowed(
+            &serde_json::json!({"realm": {"groups": ["staff"]}}),
+            "/realm/groups",
+            &allowed
+        ));
+        assert!(groups_allowed(&serde_json::json!({}), "groups", &[]));
+    }
+
+    #[test]
+    fn group_claims_support_json_pointers_and_url_security_is_explicit() {
+        let claims = serde_json::json!({"realm": {"groups": ["staff", "ops", 1]}});
+        assert_eq!(claim_groups(&claims, "/realm/groups"), vec!["staff", "ops"]);
+        assert!(groups_allowed(&claims, "/realm/groups", &["ops".into()]));
+        assert!(validate_oidc_url("https://issuer.example", false).is_ok());
+        assert!(validate_oidc_url("http://localhost/callback", false).is_err());
+        assert!(validate_oidc_url("http://localhost/callback", true).is_ok());
+        assert!(validate_oidc_url("http://issuer.example", true).is_err());
+    }
 
     #[tokio::test]
     async fn reqwest_adapter_supports_discovery_and_token_exchange() {
@@ -800,11 +953,14 @@ mod tests {
             oidc_client_id: Some("test-client".to_owned()),
             oidc_client_secret: Some("test-secret".to_owned()),
             oidc_username_claim: "preferred_username".to_owned(),
+            oidc_groups_claim: "groups".to_owned(),
+            oidc_allowed_groups: vec![],
             oidc_scopes: vec!["openid".to_owned()],
             oidc_extra_audiences: vec![],
             oidc_redirect_url: Some("http://localhost/callback".to_owned()),
             oidc_disable_pkce: false,
             oidc_frontend_base_url: None,
+            oidc_allow_insecure_localhost: true,
         })
         .await
         .unwrap();

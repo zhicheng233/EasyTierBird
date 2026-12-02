@@ -7,8 +7,13 @@ mod m20260514_000004_rename_web_config_source;
 mod m20260619_000005_managed_config_revisions;
 mod m20260920_000007_device_registry;
 mod m20260920_000009_central_network_intent;
-
 mod m20261001_000010_member_ip_allocation;
+
+mod m20261015_000011_oidc_identity;
+mod m20261016_000012_enrollment;
+mod m20261020_000013_central_groups;
+mod m20261021_000014_tenant_permissions;
+mod m20261022_000015_oidc_display_username;
 
 pub struct Migrator;
 
@@ -24,6 +29,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20260920_000007_device_registry::Migration),
             Box::new(m20260920_000009_central_network_intent::Migration),
             Box::new(m20261001_000010_member_ip_allocation::Migration),
+            Box::new(m20261015_000011_oidc_identity::Migration),
+            Box::new(m20261016_000012_enrollment::Migration),
+            Box::new(m20261020_000013_central_groups::Migration),
+            Box::new(m20261021_000014_tenant_permissions::Migration),
+            Box::new(m20261022_000015_oidc_display_username::Migration),
         ]
     }
 }

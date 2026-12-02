@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -17,6 +18,28 @@ pub struct CentralNetworkIntent {
     pub members: Vec<NetworkMemberIntent>,
     pub credentials: Vec<NetworkCredentialIntent>,
     pub acl_policy: Option<AclPolicy>,
+    #[serde(default)]
+    pub groups: Vec<NetworkGroupIntent>,
+    #[serde(default)]
+    pub transport_profile: TransportProfile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkGroupIntent {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub member_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProfile {
+    #[default]
+    Balanced,
+    TcpFirst,
+    WebsocketOnly,
+    RelayOnly,
 }
 
 impl CentralNetworkIntent {
@@ -57,11 +80,38 @@ impl CentralNetworkIntent {
             .cloned()
             .collect();
 
+        let mut emptied_groups = HashSet::new();
+        self.groups.retain_mut(|group| {
+            group
+                .member_ids
+                .retain(|id| !removed_member_ids.contains(id));
+            if group.member_ids.is_empty() {
+                emptied_groups.insert(group.name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for credential in &mut self.credentials {
+            credential
+                .grant
+                .acl_groups
+                .retain(|name| !emptied_groups.contains(name));
+        }
+        let remaining_network_groups: HashSet<_> = self
+            .groups
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect();
         if let Some(policy) = &mut self.acl_policy {
             policy.rules.retain_mut(|rule| {
                 rule.sources.retain(|source| match source {
                     AclSource::Member { member_id } => !removed_member_ids.contains(member_id),
-                    AclSource::Group { name } => !removed_groups.contains(name),
+                    AclSource::Group { name } => {
+                        !emptied_groups.contains(name)
+                            && (!removed_groups.contains(name)
+                                || remaining_network_groups.contains(name.as_str()))
+                    }
                     AclSource::All => true,
                 });
                 rule.destinations.retain(|destination| match destination {
@@ -69,6 +119,7 @@ impl CentralNetworkIntent {
                     | AclDestination::Subnet { member_id, .. } => {
                         !removed_member_ids.contains(member_id)
                     }
+                    AclDestination::Group { name } => !emptied_groups.contains(name),
                     AclDestination::All => true,
                 });
                 !rule.sources.is_empty() && !rule.destinations.is_empty()
@@ -159,6 +210,21 @@ pub enum AclDestination {
     All,
     Member { member_id: Uuid },
     Subnet { member_id: Uuid, cidrs: Vec<String> },
+    Group { name: String },
+}
+
+/// Stable revision for optimistic policy updates. Group membership order is
+/// normalized; policy rule order remains significant.
+pub fn policy_revision(groups: &[NetworkGroupIntent], policy: Option<&AclPolicy>) -> String {
+    let mut groups = groups.to_vec();
+    for group in &mut groups {
+        group.member_ids.sort();
+        group.member_ids.dedup();
+    }
+    groups.sort_by_key(|group| group.id);
+    let payload = serde_json::to_vec(&(groups, policy)).expect("policy model is serializable");
+    let digest = sha2::Sha256::digest(payload);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

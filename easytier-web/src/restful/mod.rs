@@ -1,6 +1,7 @@
 mod auth;
 pub(crate) mod captcha;
 mod central_network;
+mod enrollment;
 mod network;
 pub(crate) mod oidc;
 mod rpc;
@@ -15,7 +16,7 @@ use axum::response::Response;
 use axum::routing::{delete, post};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use axum_login::tower_sessions::{ExpiredDeletion, SessionManagerLayer};
-use axum_login::{AuthManagerLayerBuilder, AuthUser, login_required};
+use axum_login::{AuthManagerLayerBuilder, AuthUser, AuthzBackend, login_required};
 use axum_messages::MessagesManagerLayer;
 use easytier::common::config::{ConfigLoader, NetworkConfig, NetworkConfigExt, TomlConfigLoader};
 use easytier::proto::rpc_types;
@@ -55,6 +56,7 @@ pub struct RestfulServer {
     config_server_host: Option<String>,
     db: Db,
     oidc_config: oidc::OidcConfig,
+    session_cookie_secure: bool,
     web_router: Option<Router>,
 }
 
@@ -75,16 +77,19 @@ struct ConsoleInfoConfig {
     config_server_port: u16,
     config_server_host: Option<String>,
     webhook_auth: bool,
+    legacy_username_tokens: bool,
 }
 
 #[derive(serde::Serialize)]
 struct GetConsoleInfoJsonResp {
     username: String,
+    display_username: String,
     config_server_protocol: String,
     config_server_port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_server_host: Option<String>,
     webhook_auth: bool,
+    legacy_username_tokens: bool,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -141,6 +146,36 @@ fn authed_user_id(auth_session: &AuthSession) -> Result<UserIdInDb, HttpHandleEr
         })
 }
 
+/// Require an authenticated user with the named permission.
+pub async fn require_permission(
+    auth_session: &AuthSession,
+    permission: &'static str,
+) -> Result<UserIdInDb, HttpHandleError> {
+    let user = auth_session.user.as_ref().ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(other_error("Authentication required")),
+        )
+    })?;
+    let permissions = auth_session
+        .backend
+        .get_group_permissions(user)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(other_error(e.to_string())),
+            )
+        })?;
+    if !permissions.contains(&users::Permission::from(permission)) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(other_error("Permission denied")),
+        ));
+    }
+    Ok(user.id())
+}
+
 pub fn convert_db_error(e: DbErr) -> HttpHandleError {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -162,6 +197,7 @@ impl RestfulServer {
         config_server_protocol: String,
         config_server_port: u16,
         config_server_host: Option<String>,
+        session_cookie_secure: bool,
     ) -> anyhow::Result<Self> {
         assert!(client_mgr.is_running());
 
@@ -178,6 +214,7 @@ impl RestfulServer {
                 .filter(|host| !host.is_empty()),
             db,
             oidc_config,
+            session_cookie_secure,
             web_router,
         })
     }
@@ -186,10 +223,8 @@ impl RestfulServer {
         auth_session: AuthSession,
         State(client_mgr): AppState,
     ) -> Result<Json<ListSessionJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
-            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
-        };
-        let ret = client_mgr.list_sessions_by_user_id(user.id()).await;
+        let user_id = require_permission(&auth_session, "device:read").await?;
+        let ret = client_mgr.list_sessions_by_user_id(user_id).await;
         Ok(ListSessionJsonResp(ret).into())
     }
 
@@ -199,16 +234,14 @@ impl RestfulServer {
         Extension(config): Extension<ConsoleInfoConfig>,
         Extension(service): Extension<Arc<CentralNetworkService>>,
     ) -> Result<Json<GetSummaryJsonResp>, HttpHandleError> {
-        let Some(user) = auth_session.user else {
-            return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
-        };
+        let user_id = require_permission(&auth_session, "device:read").await?;
 
         let device_count = if config.webhook_auth {
-            client_mgr.list_machine_by_user_id(user.id()).await.len()
+            client_mgr.list_machine_by_user_id(user_id).await.len()
         } else {
             service
                 .db
-                .list_devices(user.id())
+                .list_devices(user_id)
                 .await
                 .map_err(convert_db_error)?
                 .len()
@@ -228,12 +261,19 @@ impl RestfulServer {
             return Err((StatusCode::UNAUTHORIZED, other_error("No such user").into()));
         };
 
+        let display_username = user
+            .db_user
+            .display_username
+            .unwrap_or_else(|| user.db_user.username.clone());
+
         Ok(GetConsoleInfoJsonResp {
             username: user.db_user.username,
+            display_username,
             config_server_protocol: config.config_server_protocol,
             config_server_port: config.config_server_port,
             config_server_host: config.config_server_host,
             webhook_auth: config.webhook_auth,
+            legacy_username_tokens: config.legacy_username_tokens,
         }
         .into())
     }
@@ -304,7 +344,7 @@ impl RestfulServer {
         let key = Key::generate();
 
         let session_layer = SessionManagerLayer::new(session_store)
-            .with_secure(false)
+            .with_secure(self.session_cookie_secure)
             .with_same_site(SameSite::Lax)
             .with_expiry(Expiry::OnInactivity(Duration::days(1)))
             .with_signed(key);
@@ -349,7 +389,7 @@ impl RestfulServer {
         let central_routes = if self.webhook_config.has_external_endpoint() {
             Router::new()
         } else {
-            central_network::CentralNetworkApi::build_route()
+            central_network::CentralNetworkApi::build_route().merge(enrollment::router())
         };
         let mut app = Router::new()
             .route("/api/v1/summary", get(Self::handle_get_summary))
@@ -374,6 +414,7 @@ impl RestfulServer {
                 config_server_port: self.config_server_port,
                 config_server_host: self.config_server_host.clone(),
                 webhook_auth: self.webhook_config.has_external_endpoint(),
+                legacy_username_tokens: self.feature_flags.allow_legacy_username_tokens,
             }))
             .layer(MessagesManagerLayer)
             .layer(auth_layer)

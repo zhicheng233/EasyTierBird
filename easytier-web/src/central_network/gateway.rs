@@ -92,14 +92,17 @@ impl GatewayRuntimeSpec {
         let mut credentials = intent
             .credentials
             .iter()
-            .map(|credential| ManagedCredentialConfig {
-                credential_id: credential.id.clone(),
-                credential_secret: credential.secret.clone(),
-                groups: credential.grant.acl_groups.clone(),
-                allow_relay: credential.grant.allow_relay,
-                allowed_proxy_cidrs: credential.grant.allowed_proxy_cidrs.clone(),
-                expiry_unix: credential.expiry_unix,
-                reusable: credential.grant.reusable,
+            .map(|credential| {
+                let effective = super::compiler::effective_managed_credential(intent, credential);
+                ManagedCredentialConfig {
+                    credential_id: effective.credential_id,
+                    credential_secret: effective.credential_secret,
+                    groups: effective.groups,
+                    allow_relay: effective.allow_relay,
+                    allowed_proxy_cidrs: effective.allowed_proxy_cidrs,
+                    expiry_unix: effective.expiry_unix,
+                    reusable: effective.reusable.unwrap_or(false),
+                }
             })
             .collect::<Vec<_>>();
         credentials.sort_by(|left, right| left.credential_id.cmp(&right.credential_id));
@@ -153,6 +156,16 @@ struct NativeGatewayRuntimeFactory;
 
 impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
     fn build(&self, spec: &GatewayRuntimeSpec) -> anyhow::Result<Arc<dyn GatewayRuntime>> {
+        // The runtime interprets this field as a whitespace/comma-separated
+        // wildcard list, so only literal mesh names can safely scope it.
+        anyhow::ensure!(
+            !spec.mesh_name.is_empty()
+                && !spec
+                    .mesh_name
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ',' | '*' | '?')),
+            "gateway network name cannot be represented as a literal relay whitelist entry"
+        );
         let config = TomlConfigLoader::default();
         config.set_inst_name(format!(
             "easytier-web-gw-{}-{}",
@@ -170,6 +183,7 @@ impl GatewayRuntimeFactory for NativeGatewayRuntimeFactory {
         flags.no_tun = true;
         flags.disable_relay_data = !spec.relay_data;
         flags.bind_device = false;
+        flags.relay_network_whitelist = spec.mesh_name.clone();
         config.set_flags(flags);
 
         if spec.secure_mode {
@@ -536,6 +550,8 @@ mod tests {
             members: Vec::new(),
             credentials: Vec::new(),
             acl_policy: None,
+            groups: Vec::new(),
+            transport_profile: Default::default(),
         }
     }
 
