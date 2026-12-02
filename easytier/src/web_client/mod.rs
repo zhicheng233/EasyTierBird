@@ -1,14 +1,15 @@
-use std::sync::Arc;
+use std::{io::Write as _, path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use easytier_core::{
     config::toml::ConfigLoader as _,
     connectivity::{manual::ManualTunnelConnector, protocol::raw::TunnelDialer},
-    management::{ConfigServerEndpoint, WebClientConfig},
+    management::{ConfigServerEndpoint, WebClientConfig, WebClientTokenStorage},
     socket::IpVersion,
     tunnel::Tunnel,
 };
+use sha2::{Digest, Sha256};
 use url::Url;
 
 #[cfg(feature = "management")]
@@ -31,6 +32,63 @@ use crate::{
 
 pub use easytier_core::management::InstanceMutationHooks as WebClientHooks;
 
+struct NativeTokenStorage {
+    path: PathBuf,
+}
+
+impl NativeTokenStorage {
+    fn new(state_dir: Option<&std::path::Path>, machine_id: uuid::Uuid, url: &Url) -> Result<Self> {
+        let state_file = crate::common::machine_id::resolve_machine_id_state_file(state_dir)?;
+        let mut endpoint = url.clone();
+        if matches!(endpoint.scheme(), "ws" | "wss")
+            && let Ok(mut segments) = endpoint.path_segments_mut()
+        {
+            segments.pop();
+        }
+        let digest = Sha256::digest(endpoint.as_str().as_bytes());
+        let fingerprint = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        Ok(Self {
+            path: state_file.with_file_name(format!("web-token-{machine_id}-{fingerprint}")),
+        })
+    }
+}
+
+#[async_trait]
+impl WebClientTokenStorage for NativeTokenStorage {
+    async fn load(&self) -> Result<Option<String>> {
+        match tokio::fs::read_to_string(&self.path).await {
+            Ok(token) => Ok(Some(token)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn store(&self, token: &str) -> Result<()> {
+        let path = self.path.clone();
+        let token = token.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            std::fs::create_dir_all(path.parent().expect("token path has parent"))?;
+            let options = atomic_write_file::OpenOptions::new();
+            #[cfg(unix)]
+            let options = {
+                let mut options = options;
+                atomic_write_file::unix::OpenOptionsExt::preserve_mode(&mut options, false);
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                options
+            };
+            let mut file = options.open(path)?;
+            file.write_all(token.as_bytes())?;
+            file.commit()?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+}
+
 pub struct WebClient {
     inner: easytier_core::management::WebClient<NativeInstanceFactory>,
 }
@@ -50,14 +108,29 @@ impl WebClient {
         S: ToString,
         H: ToString,
     {
-        let config = WebClientConfig {
-            token: token.to_string(),
-            machine_id,
-            hostname: hostname.to_string(),
-            device_os: web_client_device_os_info(),
-            easytier_version: EASYTIER_VERSION.to_owned(),
-            secure_mode,
-        };
+        let storage = Arc::new(
+            NativeTokenStorage::new(None, machine_id, &connector.remote_url())
+                .expect("cannot resolve web client state directory"),
+        );
+        Self::with_token_storage(
+            connector,
+            web_client_config(token, machine_id, hostname, secure_mode),
+            manager,
+            hooks,
+            storage,
+        )
+    }
+
+    fn with_token_storage<T>(
+        connector: T,
+        config: WebClientConfig,
+        manager: Arc<NativeInstanceManager>,
+        hooks: Option<Arc<dyn WebClientHooks>>,
+        token_storage: Arc<dyn WebClientTokenStorage>,
+    ) -> Self
+    where
+        T: TunnelDialer + 'static,
+    {
         #[cfg(feature = "management")]
         let inner = easytier_core::management::WebClient::new(
             connector,
@@ -65,6 +138,7 @@ impl WebClient {
             manager,
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
             Arc::new(NativeConfigFileStorage),
+            token_storage,
             Arc::new(NativeLoggerControl),
         );
         #[cfg(not(feature = "management"))]
@@ -74,12 +148,29 @@ impl WebClient {
             manager,
             hooks.unwrap_or_else(|| Arc::new(DefaultHooks)),
             Arc::new(easytier_core::management::UnsupportedConfigFileStorage),
+            token_storage,
         );
         Self { inner }
     }
 
     pub fn is_connected(&self) -> bool {
         self.inner.is_connected()
+    }
+}
+
+fn web_client_config(
+    token: impl ToString,
+    machine_id: uuid::Uuid,
+    hostname: impl ToString,
+    secure_mode: bool,
+) -> WebClientConfig {
+    WebClientConfig {
+        token: token.to_string(),
+        machine_id,
+        hostname: hostname.to_string(),
+        device_os: web_client_device_os_info(),
+        easytier_version: EASYTIER_VERSION.to_owned(),
+        secure_mode,
     }
 }
 
@@ -135,6 +226,11 @@ pub async fn run_web_client(
     let machine_id = resolve_machine_id(&machine_id_options)
         .with_context(|| "failed to resolve machine id for web client")?;
     let endpoint = parse_config_server_endpoint(config_server_url)?;
+    let token_storage = Arc::new(NativeTokenStorage::new(
+        machine_id_options.state_dir.as_deref(),
+        machine_id,
+        endpoint.connect_url(),
+    )?);
 
     let config = TomlConfigLoader::default();
     let global_ctx = Arc::new(GlobalCtx::new(config.clone()));
@@ -147,17 +243,15 @@ pub async fn run_web_client(
     let connector =
         runtime_one_shot_manual_connector(global_ctx, &config, manager.process_runtime())?;
 
-    Ok(WebClient::new(
+    Ok(WebClient::with_token_storage(
         ConfigServerConnector {
             url: endpoint.connect_url().clone(),
             connector,
         },
-        endpoint.token(),
-        machine_id,
-        hostname,
-        secure_mode,
+        web_client_config(endpoint.token(), machine_id, hostname, secure_mode),
         manager,
         hooks,
+        token_storage,
     ))
 }
 
@@ -166,6 +260,32 @@ mod tests {
     use std::sync::{Arc, atomic::AtomicBool};
 
     use crate::{common::MachineIdOptions, instance::factory::native_instance_manager};
+
+    #[tokio::test]
+    async fn assigned_token_is_atomic_private_and_survives_restart() {
+        use easytier_core::management::WebClientTokenStorage as _;
+        let dir = tempfile::tempdir().unwrap();
+        let machine = uuid::Uuid::new_v4();
+        let url = url::Url::parse("tcp://localhost:22020").unwrap();
+        let storage = super::NativeTokenStorage::new(Some(dir.path()), machine, &url).unwrap();
+        assert!(storage.load().await.unwrap().is_none());
+        storage.store("first").await.unwrap();
+        storage.store("assigned").await.unwrap();
+        let reopened = super::NativeTokenStorage::new(Some(dir.path()), machine, &url).unwrap();
+        assert_eq!(reopened.load().await.unwrap().as_deref(), Some("assigned"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&storage.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_manager_wait() {

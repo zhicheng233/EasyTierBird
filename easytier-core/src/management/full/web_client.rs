@@ -153,6 +153,25 @@ pub struct WebClientConfig {
     pub easytier_version: String,
     pub secure_mode: bool,
 }
+/// Host-owned persistence for the bearer token issued during enrollment.
+#[async_trait]
+pub trait WebClientTokenStorage: Send + Sync + 'static {
+    async fn load(&self) -> anyhow::Result<Option<String>>;
+    async fn store(&self, token: &str) -> anyhow::Result<()>;
+}
+
+#[derive(Default)]
+pub struct UnsupportedWebClientTokenStorage;
+
+#[async_trait]
+impl WebClientTokenStorage for UnsupportedWebClientTokenStorage {
+    async fn load(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    async fn store(&self, _token: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 
 #[async_trait]
 pub(crate) trait WebClientBackend: Send + Sync + 'static {
@@ -230,6 +249,8 @@ struct WebClientController {
     config: WebClientConfig,
     backend: Arc<dyn WebClientBackend>,
     runtime_id: uuid::Uuid,
+    token: Mutex<String>,
+    token_storage: Arc<dyn WebClientTokenStorage>,
 }
 
 /// Portable config-server client. Hosts only supply identity and adapters.
@@ -253,6 +274,7 @@ where
         instances: Arc<InstanceManager<F>>,
         hooks: Arc<dyn InstanceMutationHooks>,
         storage: Arc<dyn ConfigFileStorage>,
+        token_storage: Arc<dyn WebClientTokenStorage>,
         #[cfg(feature = "management")] logger: Arc<dyn LoggerControl>,
     ) -> Self {
         let manager_guard = instances.register_daemon();
@@ -263,7 +285,13 @@ where
             #[cfg(feature = "management")]
             logger,
         });
-        Self::start(connector, config, backend, Some(manager_guard))
+        Self::start(
+            connector,
+            config,
+            backend,
+            token_storage,
+            Some(manager_guard),
+        )
     }
 }
 
@@ -274,7 +302,13 @@ impl WebClient<()> {
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
     ) -> Self {
-        Self::start(connector, config, backend, None)
+        Self::start(
+            connector,
+            config,
+            backend,
+            Arc::new(UnsupportedWebClientTokenStorage),
+            None,
+        )
     }
 }
 
@@ -283,12 +317,15 @@ impl<F> WebClient<F> {
         connector: T,
         config: WebClientConfig,
         backend: Arc<dyn WebClientBackend>,
+        token_storage: Arc<dyn WebClientTokenStorage>,
         manager_guard: Option<DaemonGuard>,
     ) -> Self {
         let controller = Arc::new(WebClientController {
+            token: Mutex::new(config.token.clone()),
             config,
             backend,
             runtime_id: uuid::Uuid::new_v4(),
+            token_storage,
         });
         let connected = Arc::new(AtomicBool::new(false));
         let tasks = AbortOnDropHandle::new(tokio::spawn(web_client_routine(
@@ -311,11 +348,32 @@ impl<F> WebClient<F> {
     }
 }
 
+impl WebClientController {
+    async fn initialize_token(&self) -> anyhow::Result<()> {
+        if self.config.token.starts_with("etn_") {
+            self.token_storage.store(&self.config.token).await?;
+        } else if let Some(token) = self.token_storage.load().await? {
+            *self.token.lock().await = token;
+        }
+        Ok(())
+    }
+
+    async fn assign_token(&self, token: &str) -> anyhow::Result<()> {
+        self.token_storage.store(token).await?;
+        *self.token.lock().await = token.to_owned();
+        Ok(())
+    }
+}
+
 async fn web_client_routine(
     controller: Arc<WebClientController>,
     connected: Arc<AtomicBool>,
     connector: Box<dyn TunnelDialer>,
 ) {
+    if let Err(error) = controller.initialize_token().await {
+        tracing::error!(%error, "failed to initialize node token");
+        return;
+    }
     loop {
         let connection = match connect_config_server(connector.as_ref(), CONNECT_TIMEOUT).await {
             Ok(connection) => connection,
@@ -327,7 +385,7 @@ async fn web_client_routine(
         };
 
         connected.store(true, Ordering::Release);
-        tracing::info!(?connection, "connected to config server");
+        tracing::info!("connected to config server");
         let mut session = WebClientSession::new(connection, controller.clone());
         let support_encryption = match time::timeout(FEATURE_TIMEOUT, session.get_feature()).await {
             Ok(Ok(feature)) => feature.support_encryption,
@@ -413,6 +471,7 @@ fn running_instances_for_heartbeat(
 
 fn build_heartbeat_request(
     config: &WebClientConfig,
+    token: String,
     runtime_id: uuid::Uuid,
     running_network_instances: Vec<uuid::Uuid>,
     failed_network_instances: Vec<uuid::Uuid>,
@@ -420,7 +479,7 @@ fn build_heartbeat_request(
     HeartbeatRequest {
         machine_id: Some(config.machine_id.into()),
         inst_id: Some(runtime_id.into()),
-        user_token: config.token.clone(),
+        user_token: token,
         easytier_version: config.easytier_version.clone(),
         hostname: config.hostname.clone(),
         report_time: chrono::Local::now().to_rfc3339(),
@@ -505,8 +564,10 @@ impl WebClientSession {
                         break;
                     }
                 };
+                let token = controller.token.lock().await.clone();
                 let request = build_heartbeat_request(
                     &controller.config,
+                    token,
                     controller.runtime_id,
                     running_network_instances,
                     failed_network_instances,
@@ -517,7 +578,12 @@ impl WebClientSession {
                     .await
                 {
                     Ok(response) => {
-                        tracing::debug!(?response, "config-server heartbeat response");
+                        tracing::debug!(enrollment_pending = ?response.enrollment_pending, "config-server heartbeat response");
+                        if let Some(token) = response.assigned_node_token.as_deref()
+                            && let Err(error) = controller.assign_token(token).await
+                        {
+                            tracing::warn!(%error, "failed to persist assigned node token");
+                        }
                         let (next_policy, adjusted) = HeartbeatPolicy::from_response(&response);
                         if adjusted {
                             tracing::warn!(
@@ -582,6 +648,57 @@ mod tests {
 
     use super::*;
     use crate::tunnel::ring::create_ring_tunnel_pair;
+
+    #[derive(Default)]
+    struct TestTokenStorage(Mutex<Option<String>>);
+
+    #[async_trait]
+    impl WebClientTokenStorage for TestTokenStorage {
+        async fn load(&self) -> anyhow::Result<Option<String>> {
+            Ok(self.0.lock().await.clone())
+        }
+        async fn store(&self, token: &str) -> anyhow::Result<()> {
+            *self.0.lock().await = Some(token.to_owned());
+            Ok(())
+        }
+    }
+
+    fn test_controller(
+        token: &str,
+        storage: Arc<dyn WebClientTokenStorage>,
+    ) -> WebClientController {
+        WebClientController {
+            config: WebClientConfig {
+                token: token.to_owned(),
+                machine_id: uuid::Uuid::new_v4(),
+                hostname: String::new(),
+                device_os: DeviceOsInfo::default(),
+                easytier_version: String::new(),
+                secure_mode: false,
+            },
+            token: Mutex::new(token.to_owned()),
+            backend: Arc::new(ImmediateStateChangeBackend),
+            runtime_id: uuid::Uuid::new_v4(),
+            token_storage: storage,
+        }
+    }
+
+    #[tokio::test]
+    async fn assigned_heartbeat_token_survives_restart_and_explicit_rotation() {
+        let storage = Arc::new(TestTokenStorage::default());
+        let initial = test_controller("ets_setup", storage.clone());
+        initial.initialize_token().await.unwrap();
+        initial.assign_token("etn_assigned").await.unwrap();
+        assert_eq!(*initial.token.lock().await, "etn_assigned");
+        let restarted = test_controller("ets_setup", storage.clone());
+        restarted.initialize_token().await.unwrap();
+        assert_eq!(*restarted.token.lock().await, "etn_assigned");
+        let rotated = test_controller("etn_rotated", storage.clone());
+        rotated.initialize_token().await.unwrap();
+        let restarted = test_controller("ets_setup", storage);
+        restarted.initialize_token().await.unwrap();
+        assert_eq!(*restarted.token.lock().await, "etn_rotated");
+    }
 
     struct StalledThenReadyDialer {
         attempts: AtomicUsize,
@@ -727,6 +844,7 @@ mod tests {
                 easytier_version: "test-version".to_owned(),
                 secure_mode: false,
             },
+            "token".to_owned(),
             runtime_id,
             vec![registered],
             vec![failed],
@@ -777,6 +895,7 @@ mod tests {
         let (minimum, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(1),
             heartbeat_timeout_ms: Some(1),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(
@@ -788,6 +907,7 @@ mod tests {
         let (maximum, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(u32::MAX),
             heartbeat_timeout_ms: Some(u32::MAX),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(
@@ -799,6 +919,7 @@ mod tests {
         let (margin, adjusted) = HeartbeatPolicy::from_response(&HeartbeatResponse {
             heartbeat_interval_ms: Some(60_000),
             heartbeat_timeout_ms: Some(5_000),
+            ..Default::default()
         });
         assert!(adjusted);
         assert_eq!(margin.timeout_ms, 65_000);

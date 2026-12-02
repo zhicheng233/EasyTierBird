@@ -58,7 +58,7 @@ fn digest_uuid_from_str(raw: &str) -> uuid::Uuid {
     uuid::Uuid::from_bytes(b)
 }
 
-fn resolve_machine_id_state_file(state_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+pub(crate) fn resolve_machine_id_state_file(state_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     let state_dir = match state_dir {
         Some(dir) => dir.to_path_buf(),
         None => default_machine_id_state_dir()?,

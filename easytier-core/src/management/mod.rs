@@ -34,7 +34,8 @@ pub(crate) use full::register_web_client_rpc;
 pub use full::{
     ConfigFileStorage, ConfigPatchPersistence, ConfigServerEndpoint, InstanceMutationHooks,
     InstanceMutationResult, ProcessManagement, ProcessManagementRpc, UnsupportedConfigFileStorage,
-    WebClient, WebClientConfig, apply_config_patch, config_source_from_rpc, config_source_to_rpc,
+    UnsupportedWebClientTokenStorage, WebClient, WebClientConfig, WebClientTokenStorage,
+    apply_config_patch, config_source_from_rpc, config_source_to_rpc,
     network_instance_running_info,
 };
 #[cfg(feature = "management")]
