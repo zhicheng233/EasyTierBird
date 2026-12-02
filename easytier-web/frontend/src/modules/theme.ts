@@ -9,20 +9,45 @@ const media = window.matchMedia('(prefers-color-scheme: dark)');
 
 export function storedThemeMode(): ThemeMode {
     const stored = localStorage.getItem(STORAGE_KEY);
-    return stored === 'light' || stored === 'dark' ? stored : 'system';
+    return stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'dark';
 }
 
-export function applyThemeMode(mode: ThemeMode) {
-    localStorage.setItem(STORAGE_KEY, mode);
+export function syncCurrentThemeMode(mode: ThemeMode = storedThemeMode()) {
     const dark = mode === 'dark' || (mode === 'system' && media.matches);
     document.documentElement.classList.toggle('app-dark', dark);
 }
 
+export function applyThemeMode(mode: ThemeMode, persist = true) {
+    if (persist) {
+        localStorage.setItem(STORAGE_KEY, mode);
+    }
+    syncCurrentThemeMode(mode);
+}
+
+export function setThemeMode(mode: ThemeMode) {
+    applyThemeMode(mode, true);
+}
+
+export const THEME_CYCLE: ReadonlyArray<{ mode: ThemeMode; icon: string }> = [
+    { mode: 'dark', icon: 'pi pi-moon' },
+    { mode: 'light', icon: 'pi pi-sun' },
+    { mode: 'system', icon: 'pi pi-desktop' },
+];
+
+export function nextThemeMode(current: ThemeMode): ThemeMode {
+    const index = THEME_CYCLE.findIndex(entry => entry.mode === current);
+    return THEME_CYCLE[(index + 1) % THEME_CYCLE.length].mode;
+}
+
+export function themeModeIcon(mode: ThemeMode): string {
+    return THEME_CYCLE.find(entry => entry.mode === mode)?.icon ?? 'pi pi-moon';
+}
+
 export function initThemeMode() {
-    applyThemeMode(storedThemeMode());
+    syncCurrentThemeMode();
     media.addEventListener('change', () => {
         if (storedThemeMode() === 'system') {
-            applyThemeMode('system');
+            syncCurrentThemeMode('system');
         }
     });
 }

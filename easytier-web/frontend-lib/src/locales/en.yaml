@@ -712,6 +712,235 @@ web:
     theme: Theme
     logout: Logout
 
+  nb:
+    control_center: Control Center
+    peers: Peers
+    groups: Groups
+    setup_keys: Setup Keys
+    section_networking: NETWORKING
+    access_control: Access Control
+    network_routing: Network Routing
+    networks: Networks
+    section_account: ACCOUNT
+    settings: Settings
+    audit_events: Audit Events
+    collapse_sidebar: Toggle sidebar
+    active_network: Active Network
+    select_network: Select Network
+    no_networks: No networks yet
+    create_network_cta: Create Network
+    controller: Controller
+    live: Live
+    stale: Stale
+    unavailable: Unavailable
+    perspective_peer: Peer
+    perspective_group: Group
+    perspective_networks: Networks
+    search_graph: Filter nodes, IPs, groups or rules...
+    add_rule: Add Rule
+    add_peer: Add Peer
+    create_network: Create Network
+    zoom_in: Zoom in
+    zoom_out: Zoom out
+    zoom_fit: Fit to view
+    expand_group: Expand group members
+    collapse_group: Collapse group members
+    inspector: Inspector
+    peers_count: "{count} Peers"
+    rules_count: "{count} Rules"
+    perspective_connections: Connections
+    legend_title: Legend
+    legend_show: Show legend
+    legend_hide: Hide legend
+    legend_nodes: Nodes
+    legend_edges: Connections
+    node_type_group: Group
+    node_type_peer: Peer
+    node_type_policy: Policy Rule
+    node_type_subnet: Subnet Route
+    node_type_gateway: Gateway / Controller
+    node_type_network: Virtual Network
+    edge_allow: Allow Policy
+    edge_deny: Deny Policy
+    edge_p2p: Direct P2P
+    edge_relay: Relayed
+    edge_route: Route / Membership
+    conn_overview_title: Peer-to-Peer Connection Status
+    conn_matrix_title: Connectivity Matrix
+    conn_list_title: Active Peer Links
+    conn_protocol_breakdown: Protocol Breakdown
+    conn_direct_count: Direct P2P
+    conn_relay_count: Relayed
+    conn_route_count: Multi-hop Route
+    conn_total_links: Active Links
+    conn_source: Source Peer
+    conn_target: Target Peer
+    conn_mode: Mode
+    conn_protocol: Protocol
+    conn_traffic: Traffic
+    conn_empty: No active peer-to-peer links observed yet
+    conn_empty_hint: Links appear once at least two online peers establish P2P or relayed sessions in this network.
+    peer_connections: Peer Connections
+    no_peer_connections: No active links to other peers yet
+    routes_count: "{count} Routes"
+    empty_graph_title: No nodes in this network yet
+    empty_graph_hint: Add devices or create a setup key to populate the network topology and policy graph.
+    no_network_graph_hint: Create your first virtual network to visualize peers, policy flows, and gateways.
+    open_in_acl: Open in Access Control
+    open_in_routing: Open in Network Routing
+    open_in_groups: Open in Groups
+    open_in_networks: Open in Networks
+    view_node_detail: Inspect Node Runtime
+    default_allow_rule: Default Allow
+    default_deny_rule: Default Deny
+    all_peers: All Peers
+    transport: Transport
+    latency: Latency
+    direct_p2p: Direct P2P
+    relayed: Relayed
+    subnet_route: Subnet Route
+    gateway_relay: Gateway Relay
+    click_node_hint: Click any node to inspect links, groups, or rules
+    members_in_group: Group Members
+    rule_sources: Sources
+    rule_destinations: Destinations
+    rule_protocols: Protocols
+    rule_action: Action
+    rule_status: Rule Status
+    network_overview: Network Overview
+    add_peer_title: Enroll New Peer
+    status_all: All
+    status_online: Online
+    status_pending: Pending
+    status_revoked: Revoked
+    enrollment_status: Enrollment
+    pending: Pending
+    approved: Approved
+    active: Active
+    revoked: Revoked
+    expired: Expired
+    offline: Offline
+    approve: Approve
+    revoke: Revoke
+    rotate_token: Rotate Token
+    approve_groups: Default Groups
+    one_time_command_title: One-Time Enrollment Command
+    one_time_command_hint: Copy this command now and run it on the target machine. It will not be shown again.
+    copy_command: Copy Command
+    dismiss: Dismiss
+    quick_setup_key: Generate Setup Key
+    legacy_enroll_hint: Or enroll using the controller endpoint command
+    groups_title: Groups
+    groups_desc: Organize peers into logical groups for reusable access control rules and setup key defaults.
+    add_group: Add Group
+    group_name: Group Name
+    group_name_placeholder: e.g. engineering, prod-db
+    edit_members: Edit Members
+    used_in_policies: Used in Policies
+    rules_suffix: "{count} rules"
+    delete_group_confirm: Delete group "{name}"? Policy rules referencing this group may need updating.
+    groups_empty: No groups defined
+    groups_empty_hint: Create a group to organize peers and simplify access control rules.
+    conflict_reload: State changed on the server. Reload the latest data before retrying.
+    reload: Reload
+    no_members_assigned: No peers assigned
+    group_saved: Groups updated
+    group_exists: A group with that name already exists
+    setup_keys_title: Setup Keys
+    setup_keys_desc: Generate pre-authorized or reusable enrollment keys to register headless servers and peers automatically.
+    create_setup_key: Create Setup Key
+    key_id: Key ID
+    scope: Network Scope
+    all_networks: Global (All Networks)
+    key_type: Key Type
+    reusable: Reusable
+    one_off: One-off
+    max_uses: Max Uses
+    remaining_uses: Remaining Uses
+    expires_in: Expiration
+    ttl_1h: 1 hour
+    ttl_24h: 24 hours
+    ttl_7d: 7 days
+    ttl_30d: 30 days
+    auto_groups: Auto-assign Groups
+    expires_at: Expires
+    status: Status
+    revoke_key_confirm: Revoke setup key {id}? Future enrollments using it will fail.
+    setup_keys_empty: No setup keys yet
+    setup_keys_empty_hint: Create a setup key to generate an enrollment command for new peers.
+    key_active: Active
+    key_exhausted: Exhausted
+    key_expired: Expired
+    access_control_title: Access Control
+    access_control_desc: Define default traffic posture and fine-grained zero-trust firewall rules across peers, groups, and subnets.
+    default_posture: Default Posture
+    active_rules_count: Enabled Rules
+    defined_groups_count: Groups
+    view_control_center: View in Control Center
+    routing_title: Network Routing
+    routing_desc: Manage advertised subnet routes, virtual IPAM address pools, relay infrastructure, and transport profiles.
+    tab_routes: Routes
+    tab_ipam: IPAM
+    tab_relays_transport: Relays & Transport
+    subnet_cidr: Subnet CIDR
+    routing_peer: Routing Peer
+    peer_status: Peer Status
+    edit_routes: Edit Routes
+    add_route: Add Route
+    routes_empty: No subnet routes advertised
+    routes_empty_hint: Advertise local LAN CIDRs from a routing peer to expose them across the virtual network.
+    select_member: Routing Peer
+    cidr_input_label: Subnet CIDRs (comma or newline separated)
+    ipam_cidr_label: Virtual Subnet CIDR
+    ipam_available: Available IPs
+    ipam_allocated: Allocated
+    ipam_source: Source
+    ipam_status: Status
+    ipam_explicit: Explicit
+    ipam_auto: Auto
+    ipam_assigned: Assigned
+    ipam_unassigned: Unassigned
+    ipam_empty: No IPAM allocations yet
+    ipam_utilization: Subnet Utilization
+    gateway_status: Built-in Gateway
+    relay_urls: Configured Relay / Peer URLs
+    relay_data: Data Relay
+    relay_data_enabled: Data relay enabled
+    relay_data_disabled: Discovery & signaling only
+    no_relay_urls: No explicit relay peer URLs configured
+    transport_profile: Transport Profile
+    profile_balanced: Balanced (Default)
+    profile_balanced_desc: Automatic P2P UDP hole-punching, QUIC, TCP, and relay fallback.
+    profile_tcp_first: TCP First
+    profile_tcp_first_desc: Disables UDP hole punching and QUIC; prefers TCP/WS transport for restricted UDP networks.
+    profile_websocket_only: WebSocket Only
+    profile_websocket_only_desc: Restricts peer links strictly to ws:// or wss:// WebSocket endpoints.
+    profile_relay_only: Relay Only
+    profile_relay_only_desc: Forces all peer RPC and traffic through configured relay peers without direct P2P.
+    transport_ws_warning: WebSocket Only requires at least one ws:// or wss:// peer or public server URL configured on the network.
+    save_profile: Save Transport Profile
+    profile_saved: Transport profile updated
+    settings_title: Settings
+    settings_desc: Configure active network parameters, credentials, and your management console account.
+    network_settings_card: Active Network Configuration
+    account_settings_card: Account & Controller
+    controller_info: Controller Info
+    username: Username
+    display_name: Display Name
+    protocol: Config Protocol
+    change_password: Change Password
+    audit_title: Audit Events
+    audit_desc: Review security-relevant enrollment, policy, group, IPAM, and network mutations.
+    search_audit: Search event, target or details...
+    filter_event_type: Event type
+    all_events: All Events
+    event_time: Timestamp
+    event_type: Event
+    event_target: Target
+    event_details: Details
+    audit_empty: No audit events recorded
+    audit_empty_hint: Control-plane changes will appear here chronologically.
+
 mode:
   title: Mode
   switch_mode: Switch Mode

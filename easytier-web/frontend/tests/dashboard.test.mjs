@@ -43,7 +43,7 @@ function fixture() {
         online_member_count: 1, member_count: 2, network_secret: 'test-secret', peer_urls: i === 0 ? [] : ['tcp://192.0.2.1:11010'],
     }));
     const members = [{ member_id: id(101), device_id: id(1), hostname: 'Amsterdam gateway', hostname_override: null, virtual_ipv4: '10.126.126.1', online: true, running: true, version: '2.4.5', error_msg: null, runtime_virtual_ipv4: '10.126.126.1' }];
-    return { machines, networks, members, memberConfig: {}, aclPolicy: { default_action: 'allow', rules: [] }, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null };
+    return { machines, networks, members, memberConfig: {}, aclPolicy: { default_action: 'allow', rules: [] }, groups: [], policyRevision: 'revision-1', policyConflict: false, managedDevices: [{ machine_id: id(1), hostname: 'Pending device', status: 'pending' }], enrollmentKeys: [], auditEvents: [], credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null };
 }
 
 async function open(t, route = '/h', options = {}, configure = () => {}) {
@@ -81,10 +81,39 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         state.requests.push({ path, method });
         if (method !== 'GET') state.writes.push({ path, method, payload });
         if (state.failures.has(path)) return route.fulfill({ status: 503, json: { message: 'Test unavailable' } });
+        if (method === 'PUT' && path.endsWith('/ipam') && state.ipamConflict) return route.fulfill({ status: 409, json: { message: 'Conflict' } });
         let result = {};
         if (path === '/summary') result = { device_count: state.machines.length };
-        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, config_server_host: state.configServerHost, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, config_server_host: state.configServerHost, webhook_auth: state.externalConsole ?? false, legacy_username_tokens: state.legacyUsernameTokens ?? true };
         else if (path === '/machines') result = { machines: state.machines };
+        else if (path === '/devices') result = { devices: state.managedDevices };
+        else if (path === '/enrollment-keys') {
+            if (method === 'POST') { const key = { id: id(300), network_id: payload.network_id ?? null, expires_at: 2000000000, remaining_uses: payload.max_uses ?? 1 }; state.enrollmentKeys.push(key); result = { ...key, command: 'one-time-secret' }; }
+            else result = { keys: state.enrollmentKeys };
+        } else if (path.startsWith('/enrollment-keys/') && method === 'DELETE') {
+            const keyId = decodeURIComponent(path.split('/').at(-1));
+            state.enrollmentKeys = state.enrollmentKeys.filter(k => k.id !== keyId);
+            result = {};
+        } else if (/^\/devices\/[^/]+\/(approve|revoke)$/.test(path)) {
+            const device = state.managedDevices.find(d => d.machine_id === path.split('/')[2]);
+            device.status = path.endsWith('/approve') ? 'active' : 'revoked'; result = { device, ...(path.endsWith('/approve') && state.approvalCommand ? { command: 'approval-secret' } : {}) };
+        } else if (path.endsWith('/groups')) {
+            if (method === 'PUT') state.groups = payload.groups;
+            result = { groups: state.groups };
+        } else if (path.endsWith('/ipam')) {
+            if (method === 'PUT') {
+                state.ipam = {
+                    cidr: payload.cidr,
+                    available_count: payload.cidr ? 250 : 0,
+                    allocations: [{ member_id: id(101), address: payload.cidr ? '10.0.0.1' : null, source: 'allocated', status: payload.cidr ? 'assigned' : 'unassigned' }],
+                };
+            }
+            result = state.ipam ?? { cidr: '10.0.0.0/24', available_count: 250, allocations: [{ member_id: id(101), address: '10.0.0.1', source: 'allocated', status: 'assigned' }] };
+        } else if (path.endsWith('/topology')) {
+            result = state.topology ?? { revision: 'r1', generated_at: '2026-01-01', nodes: [{ member_id: id(101), device_id: id(1), hostname: 'Offline node', virtual_ipv4: null, online: false, relay: null, runtime_available: false }], links: [], gateway: { configured: true, online: false, relay_data: true }, incomplete: true };
+        } else if (path.endsWith('/relays')) {
+            result = { gateway: 'tcp://192.0.2.1:11010', peer_urls: [], relay_data: true };
+        } else if (path === '/audit-events') result = { events: state.auditEvents };
         else if (path === '/networks/gateway-info') {
             await delay(state.gatewayDelay);
             result = { enabled: state.gatewayEnabled, peer_url: 'tcp://192.0.2.1:11010', relay_data: true };
@@ -99,8 +128,9 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             if (method === 'DELETE') state.networks = state.networks.filter(n => n !== network);
             result = network ?? {};
         } else if (path.endsWith('/acl-policy')) {
-            if (method === 'PUT') state.aclPolicy = payload;
-            result = { policy: state.aclPolicy };
+            if (method === 'PUT' && state.policyConflict) return route.fulfill({ status: 409, json: { revision: 'revision-2' } });
+            if (method === 'PUT') state.aclPolicy = payload.policy;
+            result = { policy: state.aclPolicy, groups: state.groups, revision: state.policyRevision };
         } else if (/^\/networks\/[^/]+\/members$/.test(path)) {
             if (method === 'POST') payload.device_ids.forEach(device_id => state.members.push({ device_id, hostname: 'Added device', online: true }));
             result = { members: state.members, temporary_peers: state.temporaryPeers };
@@ -275,14 +305,14 @@ test('network secrets can be entered on creation and edited in settings', async 
     };
     await page.getByRole('tab', { name: 'Settings', exact: true }).click();
     const secret = page.locator('#settings-network-secret');
-    assert.equal(await secret.inputValue(), 'my-secret');
+    assert.equal(await secret.inputValue(), '', 'existing secrets are never returned');
     await page.locator('#settings-display-name').fill('Renamed');
     assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'an unchanged secret is not resent');
     await secret.fill(' changed-secret ');
     assert.equal((await save()).network_secret, 'changed-secret');
     assert.equal(state.networks.at(-1).network_secret, 'changed-secret');
-    await page.waitForFunction(() => document.querySelector('#settings-network-secret')?.value === 'changed-secret');
-    assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'the saved secret becomes the new baseline');
+    await page.waitForFunction(() => document.querySelector('#settings-network-secret')?.value === '');
+    assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'saved secrets are cleared');
 });
 
 for (const action of ['creation', 'settings']) {
@@ -481,6 +511,108 @@ test('ACL rules and network secrets use secure randomness without randomUUID', a
     assert.ok(await page.evaluate(() => window.secureRandomCalls) > randomCalls);
 });
 
+test('ACL group destinations survive a revision conflict and reload', async t => {
+    const { page, state } = await open(t, '/h/networks/network-0', {}, state => {
+        state.groups = [{ id: id(201), name: 'developers', member_ids: [id(101)] }, { id: id(202), name: 'database', member_ids: [id(101)] }];
+    });
+    await page.getByRole('tab', { name: 'Access Control', exact: true }).click();
+    await page.getByRole('button', { name: 'Add Rule', exact: true }).click();
+    const editor = page.getByRole('complementary').filter({ has: page.locator('#acl-rule-name') });
+    await editor.locator('#acl-rule-name').fill('Group ping');
+    await editor.getByText('Search and choose the members that initiate access', { exact: true }).click();
+    await page.getByRole('option', { name: 'developers', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await editor.getByText('Search and choose target members or subnets', { exact: true }).click();
+    await page.getByRole('option', { name: 'database', exact: true }).click();
+    await page.keyboard.press('Escape');
+    await editor.getByRole('checkbox', { name: 'ICMP', exact: true }).check();
+    await editor.getByRole('button', { name: 'Save Rule', exact: true }).click();
+    state.policyConflict = true;
+    await page.getByRole('button', { name: 'Save Policy', exact: true }).click();
+    await page.getByText('The policy changed elsewhere. Reload the latest version before editing again.').waitFor();
+    const write = state.writes.find(item => item.path.endsWith('/acl-policy'));
+    assert.equal(write.payload.expected_revision, 'revision-1');
+    assert.deepEqual(write.payload.policy.rules[0].destinations, [{ type: 'group', name: 'database' }]);
+    state.policyConflict = false;
+    await page.getByRole('button', { name: 'Reload policy' }).click();
+    await page.getByText('Group ping', { exact: true }).waitFor({ state: 'detached' });
+});
+
+
+
+test('management enrollment, groups, IPAM, topology and audit use server contracts', async t => {
+    const { page, state } = await open(t, '/h/management');
+    await page.getByText('Pending', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Approve', exact: true }).click();
+    await page.getByText('Approved', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Create enrollment key' }).click();
+    await page.getByText('one-time-secret', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Dismiss', exact: true }).click();
+    await page.getByText('one-time-secret', { exact: true }).waitFor({ state: 'detached' });
+    await page.getByRole('button', { name: 'Revoke', exact: true }).first().click();
+    await page.getByText('Revoked', { exact: true }).waitFor();
+    await page.getByLabel('Network', { exact: true }).click();
+    await page.getByRole('option', { name: 'Engineering', exact: true }).click();
+    await page.getByRole('button', { name: 'Groups', exact: true }).click();
+    await page.getByPlaceholder('Group name').fill('developers');
+    await page.getByRole('button', { name: 'Add group' }).click();
+    await page.getByText('developers', { exact: true }).waitFor();
+    assert.equal(state.groups[0].name, 'developers');
+    await page.getByRole('button', { name: 'IPAM', exact: true }).click();
+    await page.getByText('250 addresses available').waitFor();
+    await page.getByRole('button', { name: 'Topology', exact: true }).click();
+    await page.getByText('Topology is incomplete or stale.').waitFor();
+    await page.getByText('Offline node').waitFor();
+    await page.getByRole('button', { name: 'Audit events', exact: true }).click();
+    await page.getByText('No entries.').waitFor();
+});
+
+for (const width of [1440, 1024, 390]) for (const language of ['en', 'cn']) {
+    test(`management lifecycle and editing at ${width} ${language}`, async t => {
+        const { page, state } = await open(t, '/h/management', { viewport: { width, height: 960 } }, state => { state.approvalCommand = true; });
+        if (language === 'cn') await page.getByRole('button', { name: /Switch language|切换语言/ }).click();
+        const labels = language === 'cn'
+            ? { approve:'批准', approved:'已批准', revoke:'撤销', revoked:'已撤销', dismiss:'关闭', network:'网络', groups:'分组', name:'分组名称', add:'添加分组', members:'成员', save:'保存', delete:'删除', reload:'重新加载', conflict:'冲突：服务器状态已更改。请重新加载后重试。', topology:'拓扑', stale:'拓扑不完整或已过期。', unavailable:'运行状态不可用', refresh:'刷新' }
+            : { approve:'Approve', approved:'Approved', revoke:'Revoke', revoked:'Revoked', dismiss:'Dismiss', network:'Network', groups:'Groups', name:'Group name', add:'Add group', members:'Members', save:'Save', delete:'Delete', reload:'Reload', conflict:'Conflict: the server state changed. Reload and try again.', topology:'Topology', stale:'Topology is incomplete or stale.', unavailable:'Runtime data unavailable', refresh:'Refresh' };
+        await page.getByRole('button', { name: labels.approve, exact: true }).click();
+        await page.getByText('approval-secret', { exact: true }).waitFor();
+        await page.getByText(labels.approved, { exact: true }).waitFor();
+        await page.getByRole('button', { name: labels.dismiss, exact: true }).click();
+        await page.getByRole('button', { name: labels.revoke, exact: true }).first().click();
+        await page.getByText(labels.revoked, { exact: true }).waitFor();
+        await page.getByRole('combobox', { name: labels.network, exact: true }).click();
+        await page.getByRole('option', { name: 'Engineering', exact: true }).click();
+        await page.getByRole('button', { name: labels.groups, exact: true }).click();
+        await page.getByPlaceholder(labels.name).fill('developers');
+        await page.getByRole('button', { name: labels.add, exact: true }).click();
+        await page.getByText('developers', { exact: true }).waitFor();
+        await page.getByText(labels.members, { exact: true }).click();
+        await page.getByRole('option', { name: 'Amsterdam gateway', exact: true }).click();
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: labels.refresh, exact: true }).click();
+        await page.getByRole('button', { name: labels.save, exact: true }).click();
+        assert.deepEqual(state.groups[0].member_ids, [id(101)]);
+        await page.getByRole('button', { name: labels.delete, exact: true }).click();
+        await page.getByText('developers', { exact: true }).waitFor({ state: 'detached' });
+        await page.getByRole('button', { name: language === 'cn' ? 'IP 地址管理' : 'IPAM', exact: true }).click();
+        await page.getByText('250', { exact: false }).first().waitFor();
+        const cidr = page.getByPlaceholder(language === 'cn' ? 'IPv4 网段' : 'IPv4 CIDR');
+        await cidr.fill('10.1.0.0/24');
+        state.ipamConflict = true;
+        await page.getByRole('button', { name: labels.save, exact: true }).click();
+        await page.getByText(labels.conflict, { exact: true }).waitFor();
+        assert.equal(await cidr.inputValue(), '10.1.0.0/24');
+        state.ipamConflict = false;
+        await page.getByRole('button', { name: labels.reload, exact: true }).click();
+        await page.waitForFunction(() => document.querySelector('input[placeholder^="IPv4"]').value === '10.0.0.0/24');
+        await page.getByRole('button', { name: labels.topology, exact: true }).click();
+        await page.getByText(labels.stale, { exact: true }).waitFor();
+        state.failures.add('/networks/network-0/topology');
+        await page.getByRole('button', { name: labels.refresh, exact: true }).click();
+        await page.getByText(labels.unavailable, { exact: true }).waitFor();
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    });
+}
 test('a late member configuration response cannot overwrite the next member', async t => {
     const { page, state } = await open(t, '/h/networks/network-0', {}, state => {
         state.members.push({ ...state.members[0], member_id: id(102), device_id: id(2), hostname: 'Build server' });
@@ -551,9 +683,11 @@ test('member editing, adding and removal keep existing request semantics', async
     assert.equal(state.members[0].virtual_ipv4, '10.126.126.20');
     await page.getByRole('button', { name: 'Add Devices' }).click();
     await page.getByRole('dialog').getByRole('row').filter({ hasText: 'Build server' }).getByRole('checkbox').check();
+    await page.locator('#legacy-consent').check();
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.getByRole('row').filter({ hasText: 'Added device' }).waitFor();
     assert.deepEqual(state.writes.find(w => w.method === 'POST' && w.path.endsWith('/members')).payload.device_ids, [id(2)]);
+    assert.equal(state.writes.find(w => w.method === 'POST' && w.path.endsWith('/members')).payload.legacy_shared_secret, true);
     await page.getByRole('row').filter({ hasText: 'Added device' }).getByRole('button', { name: 'Remove Device' }).click();
     await page.getByRole('alertdialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.getByRole('row').filter({ hasText: 'Added device' }).waitFor({ state: 'detached' });
@@ -628,30 +762,6 @@ test('credentials tab and temporary devices render', async t => {
     await page.getByRole('cell', { name: /Visitor phone/ }).waitFor();
 });
 
-test('PublicServer credential exports use the configured public server', async t => {
-    const peer = 'tcp://public.example.test:11010';
-    const { page } = await open(t, '/h/networks/network-0', {}, state => {
-        Object.assign(state.networks[0], {
-            secure_mode: true, networking_method: 'PublicServer', public_server_url: peer,
-            peer_urls: [],
-        });
-        state.credentials = [{
-            credential_id: 'cred-1234567890abcdef', credential_secret: 'test-credential-secret',
-            expiry_unix: 1893456000, reusable: true, online_peers: [],
-        }];
-    });
-    await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
-    await page.getByRole('button', { name: 'Show join command', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: 'Temporary device join command' });
-    assert.equal(await dialog.locator('pre').textContent(),
-        `easytier-core --network-name team-0 --secure-mode --credential test-credential-secret -p ${peer}`);
-    await dialog.getByRole('button', { name: 'Config file', exact: true }).click();
-    assert.equal(await dialog.locator('pre').textContent(), [
-        '[network_identity]', 'network_name = "team-0"', '',
-        '[[peer]]', `uri = "${peer}"`, '',
-        '[secure_mode]', 'enabled = true', 'local_private_key = "test-credential-secret"',
-    ].join('\n'));
-});
 
 test('node detail gives empty peers a clear home and keeps actions separate', async t => {
     const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => { state.networks[0].network_id = id(100); });
@@ -766,19 +876,26 @@ test('empty and failed lists recover without presenting an empty result as succe
 
 test('responsive layouts, localization, dark mode and mobile drawer', async t => {
     const { page, state } = await open(t);
+    // Unconfigured theme defaults to dark carbon (#111215).
+    assert.equal(await page.locator('.web-console').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(17, 18, 21)');
     const workspaceMenu = page.locator('.console-sidebar').getByRole('menu', { name: 'Navigation' });
     await workspaceMenu.focus();
-    await page.keyboard.press('ArrowDown'); // Dashboard -> Device List
+    await page.keyboard.press('ArrowDown'); // Control Center -> Dashboard
+    await page.keyboard.press('ArrowDown'); // Dashboard -> Peers
     await page.keyboard.press('Enter');
     await page.waitForURL('**/#/h/deviceList');
-    await workspaceMenu.locator('[aria-current="page"]', { hasText: 'Device List' }).waitFor();
-    assert.equal(await workspaceMenu.locator('[aria-current="page"]').textContent(), 'Device List');
+    await workspaceMenu.locator('[aria-current="page"] .p-menu-item-label', { hasText: 'Peers' }).waitFor();
+    assert.equal(await workspaceMenu.locator('[aria-current="page"] .p-menu-item-label').textContent(), 'Peers');
     const networkMenu = page.locator('.console-sidebar').getByRole('menu', { name: 'Networks' });
     await networkMenu.focus();
-    await page.keyboard.press('ArrowDown'); // Networks overview -> Engineering (first nav-child)
+    await page.keyboard.press('ArrowDown'); // Access Control -> Network Routing
+    await page.keyboard.press('ArrowDown'); // Network Routing -> Networks
+    await page.keyboard.press('ArrowDown'); // Networks -> Engineering (first nav-child)
     await page.keyboard.press('Enter');
     await page.waitForURL('**/networks/network-0');
-    await networkMenu.locator('[aria-current="page"]', { hasText: 'Engineering' }).waitFor();
+    await networkMenu.locator('[aria-current="page"] .p-menu-item-label', { hasText: 'Engineering' }).waitFor();
+    await page.evaluate(() => localStorage.setItem('console-theme-mode', 'system'));
+    await page.reload();
     for (const colorScheme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme });
         for (const width of [1440, 1024, 390]) {
@@ -791,7 +908,7 @@ test('responsive layouts, localization, dark mode and mobile drawer', async t =>
                         await page.getByRole('button', { name: /Switch language|切换语言/ }).click();
                     }
                     await page.locator('.p-skeleton').first().waitFor({ state: 'detached' });
-                    assert.equal(await page.locator('.web-console').evaluate(el => getComputedStyle(el).backgroundColor), colorScheme === 'light' ? 'rgb(247, 248, 249)' : 'rgb(16, 23, 30)');
+                    assert.equal(await page.locator('.web-console').evaluate(el => getComputedStyle(el).backgroundColor), colorScheme === 'light' ? 'rgb(246, 247, 248)' : 'rgb(17, 18, 21)');
                     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${name} ${width} ${colorScheme} must not overflow`);
                     if (screenshotDir) await page.screenshot({ path: `${screenshotDir}/${name}-${language}-${colorScheme}-${width}.png`, fullPage: true, animations: 'disabled' });
                 }
@@ -809,7 +926,7 @@ test('responsive layouts, localization, dark mode and mobile drawer', async t =>
     await page.keyboard.press('Escape');
     await page.locator('.mobile-nav-toggle').click();
     await page.locator('.console-mobile-nav').getByRole('menu', { name: '导航' }).waitFor();
-    await page.locator('.console-mobile-nav').getByRole('link', { name: '设备列表', exact: true }).click();
+    await page.locator('.console-mobile-nav').getByRole('link', { name: /^节点/ }).click();
     await page.locator('.console-mobile-nav').waitFor({ state: 'detached' });
     await page.locator('.mobile-nav-toggle').click();
     await page.locator('.console-mobile-nav').getByRole('link').first().click();
@@ -827,4 +944,174 @@ test('external Console keeps the device dashboard without central requests or na
     assert.equal(state.requests.some(request => request.path.startsWith('/networks')), false);
     assert.equal(await page.locator('a[href*="/networks"]').count(), 0);
     assert.equal(await page.locator('.p-message-warn').count(), 0);
+});
+
+test('control center renders group policy and live peer graphs, switches perspectives, and inspects nodes', async t => {
+    const { page, state } = await open(t, '/h/control-center', {}, state => {
+        state.members.push({
+            member_id: id(102),
+            device_id: id(2),
+            hostname: 'Build server',
+            hostname_override: null,
+            virtual_ipv4: '10.126.126.2',
+            online: true,
+            running: true,
+            version: '2.4.5',
+            error_msg: null,
+            runtime_virtual_ipv4: '10.126.126.2',
+            proxy_cidrs: ['192.168.50.0/24'],
+        });
+        state.groups = [
+            { id: id(201), name: 'developers', member_ids: [id(101)] },
+            { id: id(202), name: 'database', member_ids: [id(102)] },
+        ];
+        state.aclPolicy = {
+            default_action: 'deny',
+            rules: [{
+                id: 'rule-1',
+                name: 'Allow DB',
+                enabled: true,
+                action: 'allow',
+                sources: [{ type: 'group', name: 'developers' }],
+                destinations: [{ type: 'group', name: 'database' }],
+                protocols: [{ protocol: 'tcp', ports: ['5432'], stateful: true }],
+            }],
+        };
+        state.topology = {
+            revision: 'r2',
+            generated_at: new Date().toISOString(),
+            nodes: [
+                { member_id: id(101), device_id: id(1), hostname: 'Amsterdam gateway', virtual_ipv4: '10.126.126.1', online: true, relay: false, runtime_available: true },
+                { member_id: id(102), device_id: id(2), hostname: 'Build server', virtual_ipv4: '10.126.126.2', online: true, relay: false, runtime_available: true },
+            ],
+            links: [{
+                source_member_id: id(101),
+                target_member_id: id(102),
+                kind: 'p2p',
+                transport: 'tcp',
+                latency_ms: 12,
+                rx_bytes: 1024,
+                tx_bytes: 2048,
+                last_seen: new Date().toISOString(),
+            }],
+            gateway: { configured: true, online: true, relay_data: true },
+            incomplete: false,
+        };
+    });
+
+    await page.getByTestId('cc-live-pill').getByText('Live', { exact: true }).waitFor();
+    await page.locator('[data-node-id="src:group:developers"]').waitFor();
+    await page.locator('[data-node-id="policy:rule-1"]').getByText('TCP 5432', { exact: true }).waitFor();
+    await page.locator('[data-node-id="dst:group:database"]').waitFor();
+    assert.ok(await page.locator('.cc-svg path[stroke="#22c55e"][stroke-dasharray="5 4"]').count() >= 2);
+
+    // Verify card text is not truncated by ellipses
+    const truncatedCount = await page.evaluate(() =>
+        [...document.querySelectorAll('.cc-node-title, .cc-node-sub')].filter(el => el.scrollWidth > el.clientWidth + 1).length,
+    );
+    assert.equal(truncatedCount, 0, 'card titles and subtitles should fit without truncation');
+
+    // Expanding source group places its peer to the LEFT so policy curves never pass behind it
+    await page.locator('[data-node-id="src:group:developers"] .cc-expand-btn').click();
+    await page.locator(`[data-node-id="src:group:developers:member:${id(101)}"]`).waitFor();
+    const leftOrder = await page.evaluate((mId) => {
+        const peer = document.querySelector(`[data-node-id="src:group:developers:member:${mId}"]`).getBoundingClientRect();
+        const group = document.querySelector('[data-node-id="src:group:developers"]').getBoundingClientRect();
+        return { peerRight: peer.right, groupLeft: group.left };
+    }, id(101));
+    assert.ok(leftOrder.peerRight < leftOrder.groupLeft, 'expanded source peer must sit to the left of its source group');
+
+    // Hovering a card displays its node type in the bottom-center bar
+    await page.locator('[data-node-id="policy:rule-1"]').hover();
+    await page.getByTestId('cc-hover-bar').getByText('Policy Rule', { exact: true }).waitFor();
+
+    // Collapsible bottom-right legend toggles cleanly
+    await page.getByTestId('cc-legend').waitFor();
+    await page.getByTestId('cc-legend-toggle').click();
+    await page.getByTestId('cc-legend').waitFor({ state: 'detached' });
+    await page.getByTestId('cc-legend-toggle').click();
+    await page.getByTestId('cc-legend').waitFor();
+
+    await page.getByTestId('cc-view-peer').click();
+    await page.locator('.cc-edge-label', { hasText: 'TCP · 12 ms' }).waitFor();
+    await page.locator('[data-node-kind="subnet"]', { hasText: '192.168.50.0/24' }).waitFor();
+    // All peer cards align in one vertical column so Gateway lines never cross behind a peer
+    const peerXs = await page.locator('[data-node-kind="peer"]').evaluateAll(els => els.map(e => Math.round(e.getBoundingClientRect().left)));
+    assert.equal(new Set(peerXs).size, 1, 'peers should share one vertical column');
+
+    await page.getByTestId('cc-view-networks').click();
+    await page.locator('[data-node-id="network:network-0"]', { hasText: 'Engineering' }).waitFor();
+
+    // Connections tab shows P2P/Relay breakdown, connectivity matrix, and active links table
+    await page.getByTestId('cc-view-connections').click();
+    await page.getByTestId('cc-connections-panel').getByText('TCP · 1 (100%)').waitFor();
+    await page.getByTestId('cc-connections-panel').locator('.cc-matrix').getByText('P2P · TCP · 12ms').first().waitFor();
+    assert.equal(await page.getByTestId('cc-connections-panel').locator('.cc-matrix').getByText('P2P · TCP · 12ms').count(), 2);
+    await page.getByTestId('cc-connections-panel').getByRole('cell', { name: '12 ms', exact: true }).waitFor();
+
+    await page.getByTestId('cc-view-group').click();
+    await page.locator('[data-node-id="src:group:developers"]').click();
+    await page.locator('.cc-inspector-drawer').getByText('developers').waitFor();
+    await page.keyboard.press('Escape');
+
+    state.topology = { ...state.topology, incomplete: true, generated_at: '2026-01-01T00:00:00Z' };
+    await page.reload();
+    await page.getByTestId('cc-live-pill').getByText('Stale', { exact: true }).waitFor();
+});
+
+test('dedicated NetBird pages (groups, setup keys, routing, access control, audit) share active network and enforce contracts', async t => {
+    const { page, state } = await open(t, '/h/groups', {}, state => {
+        state.members[0].proxy_cidrs = ['192.168.50.0/24'];
+        state.auditEvents = [{
+            id: 'evt-1',
+            event_type: 'device.approved',
+            target_type: 'device',
+            target_id: id(1),
+            details: { source: 'test' },
+            created_at: 1760000000,
+        }];
+    });
+
+    await page.locator('.page-heading').getByRole('button', { name: 'Add Group', exact: true }).click();
+    await page.locator('#nb-new-group-name').fill('sre');
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.getByRole('cell', { name: 'sre' }).waitFor();
+    assert.equal(state.groups[0].name, 'sre');
+
+    await page.goto(`${base}/#/h/setup-keys`);
+    await page.locator('.page-heading').getByRole('button', { name: 'Create Setup Key', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Create Setup Key', exact: true }).click();
+    await page.getByText('one-time-secret', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Dismiss', exact: true }).click();
+    await page.getByText('one-time-secret', { exact: true }).waitFor({ state: 'detached' });
+
+    await page.goto(`${base}/#/h/routing`);
+    await page.locator('.desktop-list').getByText('192.168.50.0/24', { exact: true }).waitFor();
+    await page.getByRole('tab', { name: 'IPAM', exact: true }).click();
+    await page.locator('#routing-ipam-cidr').fill('10.20.0.0/24');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    assert.equal(state.ipam.cidr, '10.20.0.0/24');
+
+    await page.getByRole('tab', { name: 'Relays & Transport', exact: true }).click();
+    await page.locator('[data-profile="tcp_first"]').click();
+    const savedProfile = page.waitForResponse(r => r.url().endsWith('/networks/network-0') && r.request().method() === 'PATCH');
+    await page.getByRole('button', { name: 'Save Transport Profile', exact: true }).click();
+    await savedProfile;
+    assert.equal(state.networks[0].transport_profile, 'tcp_first');
+
+    await page.goto(`${base}/#/h/access-control`);
+    await page.locator('.summary-strip').getByText('Allow by default', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Add Rule', exact: true }).waitFor();
+
+    await page.goto(`${base}/#/h/audit-events`);
+    await page.locator('.desktop-list').getByText('device.approved', { exact: true }).waitFor();
+
+    for (const width of [1440, 1024, 390]) {
+        await page.setViewportSize({ width, height: 960 });
+        for (const route of ['/h/control-center', '/h/groups', '/h/setup-keys', '/h/routing', '/h/access-control', '/h/settings', '/h/audit-events']) {
+            await page.goto(`${base}/#${route}`);
+            await page.locator('.console-page').waitFor();
+            assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${route} at ${width}px must not overflow`);
+        }
+    }
 });

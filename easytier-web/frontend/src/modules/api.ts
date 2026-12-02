@@ -1,6 +1,7 @@
 import axios, { AxiosError, AxiosInstance, AxiosResponse, InternalAxiosRequestConfig } from 'axios';
 import { type Api, NetworkTypes, Utils } from 'easytier-frontend-lib';
 import { Md5 } from 'ts-md5';
+import { attachDevMockAdapter } from './dev-mock';
 
 export interface ValidateConfigResponse {
     toml_config: string;
@@ -59,6 +60,14 @@ export interface ParseConfigResponse {
     error?: string;
 }
 
+export type TransportProfile = 'balanced' | 'tcp_first' | 'websocket_only' | 'relay_only';
+
+export interface NetworkRelaysInfo {
+    gateway?: string | null;
+    peer_urls: string[];
+    relay_data: boolean;
+}
+
 export interface CentralNetworkSettings {
     display_name: string;
     network_name?: string | null;
@@ -67,6 +76,7 @@ export interface CentralNetworkSettings {
     peer_urls: string[];
     virtual_cidr?: string | null;
     secure_mode?: boolean;
+    transport_profile?: TransportProfile;
 }
 
 export interface CentralNetworkSummary {
@@ -81,12 +91,11 @@ export interface CentralNetworkSummary {
 }
 
 export interface CentralNetworkDetail extends CentralNetworkSummary {
-    network_secret: string;
     virtual_cidr?: string | null;
     public_server_url?: string | null;
     peer_urls: string[];
+    transport_profile?: TransportProfile;
 }
-
 export interface CentralNetworkMember {
     member_id: string;
     device_id: string;
@@ -144,10 +153,13 @@ export interface NodeAclRuleStat {
 
 export interface NetworkCredential {
     credential_id: string;
-    credential_secret: string;
     expiry_unix: number;
     reusable: boolean;
     online_peers: TemporaryPeer[];
+}
+
+export interface GeneratedNetworkCredential extends NetworkCredential {
+    credential_secret: string;
 }
 
 /// A device currently online through a credential; `credential_id` is null
@@ -173,12 +185,14 @@ export interface BlockedDevice {
 
 export interface ConsoleInfo {
     username: string;
+    display_username?: string;
     config_server_protocol: string;
     config_server_port: number;
     /// Operator-configured address for the enrollment command; absent when the
     /// dashboard should use the browser origin.
     config_server_host?: string | null;
     webhook_auth: boolean;
+    legacy_username_tokens?: boolean;
 }
 
 export type AclSelector =
@@ -210,6 +224,65 @@ export interface AclPolicy {
 
 export interface AclPolicyInfo {
     policy: AclPolicy;
+    groups: NetworkGroup[];
+    revision: string;
+}
+
+export interface NetworkGroup {
+    id: string;
+    name: string;
+    member_ids: string[];
+}
+
+export interface EnrollmentKey {
+    id: string;
+    network_id?: string | null;
+    expires_at: number;
+    remaining_uses: number;
+}
+
+export interface EnrollmentKeyCreated extends EnrollmentKey {
+    command: string;
+}
+
+export interface ManagedDevice {
+    machine_id: string;
+    hostname?: string | null;
+    status: 'pending' | 'approved' | 'active' | 'revoked' | 'expired' | 'offline' | string;
+    groups?: string[];
+    last_seen_at?: string | null;
+}
+
+export interface IpamAllocation {
+    member_id: string;
+    address: string | null;
+    source: 'explicit' | 'allocated' | string;
+    status: 'assigned' | 'unassigned';
+}
+
+export interface IpamInfo {
+    cidr: string | null;
+    allocations: IpamAllocation[];
+    available_count: number;
+}
+
+export interface TopologyInfo {
+    revision: string;
+    generated_at: string;
+    nodes: Array<{ member_id: string; device_id: string; hostname: string | null; virtual_ipv4: string | null; online: boolean; relay: boolean | null; runtime_available: boolean }>;
+    links: Array<{ source_member_id: string; target_member_id: string; kind: string; transport?: string | null; latency_ms: number | null; rx_bytes: number | null; tx_bytes: number | null; last_seen: string | null }>;
+    gateway: { configured: boolean; online: boolean; relay_data: boolean };
+    incomplete: boolean;
+}
+
+export interface AuditEvent {
+    id: string;
+    event_type: string;
+    target_type?: string;
+    target_id?: string;
+    actor_user_id?: number | null;
+    details?: Record<string, unknown>;
+    created_at: number;
 }
 
 export class ApiClient {
@@ -225,6 +298,9 @@ export class ApiClient {
             },
         });
         this.authFailedCb = authFailedCb;
+        if (import.meta.env.DEV) {
+            attachDevMockAdapter(this.client);
+        }
 
         // 添加请求拦截器
         this.client.interceptors.request.use((config: InternalAxiosRequestConfig) => {
@@ -235,25 +311,14 @@ export class ApiClient {
 
         // 添加响应拦截器
         this.client.interceptors.response.use((response: AxiosResponse) => {
-            console.debug('Axios Response:', response);
+            // Responses can contain one-time credentials and must not be logged.
             return response.data; // 假设服务器返回的数据都在data属性中
         }, (error: any) => {
-            if (error.response) {
-                let response: AxiosResponse = error.response;
-                if (response.status == 401 && this.authFailedCb) {
-                    console.error('Unauthorized:', response.data);
-                    this.authFailedCb();
-                } else {
-                    // 请求已发出，但是服务器响应的状态码不在2xx范围
-                    console.error('Response Error:', error.response.data);
-                }
-            } else if (error.request) {
-                // 请求已发出，但是没有收到响应
-                console.error('Request Error:', error.request);
-            } else {
-                // 发生了一些问题导致请求未发出
-                console.error('Error:', error.message);
-            }
+            // Axios errors may retain request payloads and one-time credentials.
+            // Log only the status; callers still receive the original error.
+            const status = error.response?.status;
+            if (status === 401) this.authFailedCb?.();
+            console.error('API request failed', status ?? 'no response');
             return Promise.reject(error);
         });
     }
@@ -383,8 +448,8 @@ export class ApiClient {
         return { members: response.members, temporary_peers: response.temporary_peers ?? [] };
     }
 
-    public async add_network_members(network_id: string, device_ids: string[], temporary = false, ttl_seconds?: number): Promise<undefined> {
-        await this.client.post(`/networks/${network_id}/members`, { device_ids, temporary, ttl_seconds });
+    public async add_network_members(network_id: string, device_ids: string[], temporary = false, ttl_seconds?: number, legacy_shared_secret = false): Promise<undefined> {
+        await this.client.post(`/networks/${network_id}/members`, { device_ids, temporary, ttl_seconds, legacy_shared_secret });
     }
 
     public async get_network_acl_policy(network_id: string): Promise<AclPolicyInfo> {
@@ -392,8 +457,8 @@ export class ApiClient {
         return response;
     }
 
-    public async update_network_acl_policy(network_id: string, policy: AclPolicy): Promise<AclPolicyInfo> {
-        const response = await this.client.put<any, AclPolicyInfo>(`/networks/${network_id}/acl-policy`, policy);
+    public async update_network_acl_policy(network_id: string, policy: AclPolicy, expected_revision?: string): Promise<AclPolicyInfo> {
+        const response = await this.client.put<any, AclPolicyInfo>(`/networks/${network_id}/acl-policy`, { policy, expected_revision });
         return response;
     }
 
@@ -497,8 +562,8 @@ export class ApiClient {
         return response.credentials;
     }
 
-    public async generate_credential(network_id: string, ttl_seconds: number, reusable = true, credential_id?: string): Promise<NetworkCredential> {
-        return await this.client.post<any, NetworkCredential>(`/networks/${network_id}/credentials`, {
+    public async generate_credential(network_id: string, ttl_seconds: number, reusable = true, credential_id?: string): Promise<GeneratedNetworkCredential> {
+        return await this.client.post<any, GeneratedNetworkCredential>(`/networks/${network_id}/credentials`, {
             ttl_seconds,
             reusable,
             credential_id,
@@ -507,6 +572,67 @@ export class ApiClient {
 
     public async revoke_credential(network_id: string, credential_id: string): Promise<undefined> {
         await this.client.delete(`/networks/${network_id}/credentials/${encodeURIComponent(credential_id)}`);
+    }
+
+    public async create_enrollment_key(data: { network_id?: string; expires_in_seconds: number; max_uses: number; default_groups: string[] }): Promise<EnrollmentKeyCreated> {
+        return await this.client.post<any, EnrollmentKeyCreated>('/enrollment-keys', data);
+    }
+
+    public async list_enrollment_keys(): Promise<EnrollmentKey[]> {
+        const response = await this.client.get<any, { keys: EnrollmentKey[] }>('/enrollment-keys');
+        return response.keys;
+    }
+
+    public async revoke_enrollment_key(id: string): Promise<void> {
+        await this.client.delete(`/enrollment-keys/${encodeURIComponent(id)}`);
+    }
+
+    public async list_managed_devices(): Promise<ManagedDevice[]> {
+        const response = await this.client.get<any, { devices: ManagedDevice[] }>('/devices');
+        return response.devices;
+    }
+
+    public async approve_device(machine_id: string, groups: string[] = []): Promise<{ device: ManagedDevice; command?: string }> {
+        return await this.client.post<any, { device: ManagedDevice; command?: string }>(`/devices/${encodeURIComponent(machine_id)}/approve`, { groups });
+    }
+
+    public async revoke_device(machine_id: string): Promise<void> {
+        await this.client.post(`/devices/${encodeURIComponent(machine_id)}/revoke`);
+    }
+
+    public async rotate_device_token(machine_id: string): Promise<{ command: string }> {
+        return await this.client.post<any, { command: string }>(`/devices/${encodeURIComponent(machine_id)}/rotate-token`);
+    }
+
+    public async list_network_groups(network_id: string): Promise<NetworkGroup[]> {
+        const response = await this.client.get<any, { groups: NetworkGroup[] }>(`/networks/${network_id}/groups`);
+        return response.groups;
+    }
+
+    public async update_network_groups(network_id: string, groups: NetworkGroup[]): Promise<NetworkGroup[]> {
+        const response = await this.client.put<any, { groups: NetworkGroup[] }>(`/networks/${network_id}/groups`, { groups });
+        return response.groups;
+    }
+
+    public async get_network_ipam(network_id: string): Promise<IpamInfo> {
+        return await this.client.get<any, IpamInfo>(`/networks/${network_id}/ipam`);
+    }
+
+    public async update_network_ipam(network_id: string, cidr: string | null): Promise<IpamInfo> {
+        return await this.client.put<any, IpamInfo>(`/networks/${network_id}/ipam`, { cidr });
+    }
+
+    public async get_network_topology(network_id: string): Promise<TopologyInfo> {
+        return await this.client.get<any, TopologyInfo>(`/networks/${network_id}/topology`);
+    }
+
+    public async get_network_relays(network_id: string): Promise<NetworkRelaysInfo> {
+        return await this.client.get<any, NetworkRelaysInfo>(`/networks/${network_id}/relays`);
+    }
+
+    public async list_audit_events(): Promise<AuditEvent[]> {
+        const response = await this.client.get<any, { events: AuditEvent[] }>('/audit-events');
+        return response.events;
     }
 
     public async get_gateway_info(): Promise<GatewayInfo> {

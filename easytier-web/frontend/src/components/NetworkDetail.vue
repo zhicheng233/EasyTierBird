@@ -6,10 +6,10 @@ import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { Config, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
 import AclPolicyTab from './AclPolicyTab.vue';
-import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember, type NetworkCredential, type NodeAclRuleStat, type NodePeerInfo, type NodeRouteInfo, type TemporaryPeer } from '../modules/api';
+import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember, type GeneratedNetworkCredential, type NetworkCredential, type NodeAclRuleStat, type NodePeerInfo, type NodeRouteInfo, type TemporaryPeer } from '../modules/api';
 import { normalizeVirtualSubnet } from '../modules/virtual-subnet';
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute();
 const router = useRouter();
 const toast = useToast();
@@ -109,11 +109,14 @@ const openAddMember = async () => {
     }
     selectedDevices.value = [];
     addTemporary.value = false;
+    legacyConsent.value = false;
     addTtlHours.value = 7 * 24;
     addMemberVisible.value = true;
 };
 
 const addTemporary = ref(false);
+const legacyConsent = ref(false);
+const requiresLegacyConsent = computed(() => !addTemporary.value && !(network.value?.secure_mode && network.value?.networking_method === 'Gateway'));
 const addTtlHours = ref(7 * 24);
 const addTtlOptions = [
     { label: t('web.network_detail.ttl_24h'), value: 24 },
@@ -133,6 +136,7 @@ const addMembers = async () => {
             deviceIds,
             addTemporary.value,
             addTemporary.value ? addTtlHours.value * 3600 : undefined,
+            requiresLegacyConsent.value && legacyConsent.value,
         );
         addMemberVisible.value = false;
         await loadAll();
@@ -295,8 +299,6 @@ const settingsForm = ref({
     secure_mode: false,
     regenerate_secret: false,
 });
-// The secret is only sent when it differs from the one the form loaded.
-const settingsSecretBaseline = ref('');
 // Initial nodes in the same model as the GUI config form; an empty list
 // means Standalone.
 const initialNodes = ref<string[]>([]);
@@ -319,12 +321,11 @@ const loadSettingsForm = () => {
     settingsForm.value = {
         display_name: network.value.display_name,
         network_name: network.value.network_name,
-        network_secret: network.value.network_secret,
+        network_secret: '',
         virtual_cidr: network.value.virtual_cidr ?? '',
         secure_mode: network.value.secure_mode ?? false,
         regenerate_secret: false,
     };
-    settingsSecretBaseline.value = network.value.network_secret;
     // Present every networking method as an initial-node list: the gateway
     // URL for gateway networks, the stored peers otherwise.
     switch (network.value.networking_method) {
@@ -367,16 +368,12 @@ const saveSettings = async () => {
             peer_urls: method === 'Manual' ? initialNodes.value : [],
             virtual_cidr: normalizeVirtualSubnet(settingsForm.value.virtual_cidr) || null,
             secure_mode: settingsForm.value.secure_mode,
+            ...(network.value?.transport_profile ? { transport_profile: network.value.transport_profile } : {}),
         };
-        const secret = settingsForm.value.regenerate_secret ? uuidv4()
-            : settingsForm.value.network_secret !== settingsSecretBaseline.value ? settingsForm.value.network_secret.trim()
-            : undefined;
-        const updated = await api?.update_network(networkId.value, settings, secret);
+        const secret = settingsForm.value.regenerate_secret ? uuidv4() : settingsForm.value.network_secret.trim() || undefined;
+        await api?.update_network(networkId.value, settings, secret);
         settingsForm.value.regenerate_secret = false;
-        if (updated) {
-            settingsForm.value.network_secret = updated.network_secret;
-            settingsSecretBaseline.value = updated.network_secret;
-        }
+        settingsForm.value.network_secret = '';
         await loadAll();
         toast.add({ severity: 'success', summary: t('web.network_detail.settings'), detail: t('web.device_management.config_saved'), life: 2000 });
     } catch (e: any) {
@@ -682,7 +679,7 @@ const ttlOptions = [
 const generateVisible = ref(false);
 const generating = ref(false);
 const generateForm = ref({ ttl_hours: 24, reusable: true });
-const generatedCredential = ref<NetworkCredential | null>(null);
+const generatedCredential = ref<GeneratedNetworkCredential | null>(null);
 
 const openGenerateCredential = () => {
     generateForm.value = { ttl_hours: 24, reusable: true };
@@ -719,7 +716,6 @@ const revokeCredential = (credential: NetworkCredential) => {
             try {
                 await api?.revoke_credential(networkId.value, credential.credential_id);
                 await loadCredentials();
-                revealedSecrets.value.delete(credential.credential_id);
             } catch (e: any) {
                 toast.add({ severity: 'error', summary: t('web.network_detail.revoke_credential'), detail: e?.response?.data?.message ?? String(e), life: 5000 });
             }
@@ -727,25 +723,6 @@ const revokeCredential = (credential: NetworkCredential) => {
     });
 };
 
-// --- credential secret reveal & join command viewer ---
-
-const revealedSecrets = ref(new Set<string>());
-
-const toggleSecretRevealed = (credential: NetworkCredential) => {
-    const next = new Set(revealedSecrets.value);
-    if (next.has(credential.credential_id)) {
-        next.delete(credential.credential_id);
-    } else {
-        next.add(credential.credential_id);
-    }
-    revealedSecrets.value = next;
-};
-
-const joinCommandCredential = ref<NetworkCredential | null>(null);
-
-const showJoinCommand = (credential: NetworkCredential) => {
-    joinCommandCredential.value = credential;
-};
 
 const credentialJoinPeer = () => {
     if (!network.value) return '';
@@ -767,32 +744,6 @@ const credentialJoinCommand = (secret: string) => {
     ].filter(Boolean).join(' ');
 };
 
-// Config-file form of the same join: the credential secret doubles as the
-// node's x25519 private key; the matching public key is derived on load.
-const credentialJoinToml = (secret: string) => {
-    if (!network.value) return '';
-    const peer = credentialJoinPeer();
-    return [
-        '[network_identity]',
-        `network_name = "${network.value.network_name}"`,
-        '',
-        '[[peer]]',
-        `uri = "${peer}"`,
-        '',
-        '[secure_mode]',
-        'enabled = true',
-        `local_private_key = "${secret}"`,
-    ].join('\n');
-};
-
-type JoinFormat = 'cli' | 'toml';
-const joinFormat = ref<JoinFormat>('cli');
-const joinFormatOptions = [
-    { label: t('web.network_detail.credential_join_cli'), value: 'cli' },
-    { label: t('web.network_detail.credential_join_toml'), value: 'toml' },
-];
-const joinText = (secret: string) =>
-    joinFormat.value === 'cli' ? credentialJoinCommand(secret) : credentialJoinToml(secret);
 
 const copyText = async (text: string, what: string) => {
     let copied = false;
@@ -1093,20 +1044,6 @@ const switchTab = async (tab: string) => {
                 <DataTable :value="credentials ?? []" dataKey="credential_id" size="small" class="console-table" scrollable tableStyle="min-width: 50rem"
                     :rowClass="(data: any) => data.credential_id === highlightedCredential ? 'credential-row-highlight' : ''">
                     <Column field="credential_id" :header="t('web.network_detail.credential_id')" />
-                    <Column :header="t('web.network_detail.credential_secret')"><template #body="{ data }">
-                        <div class="flex items-center gap-1.5">
-                            <span v-if="revealedSecrets.has(data.credential_id)" class="font-mono text-xs break-all">{{ data.credential_secret }}</span>
-                            <span v-else class="font-mono text-xs select-none">••••••••••••••••••••••</span>
-                            <Button :icon="revealedSecrets.has(data.credential_id) ? 'pi pi-eye-slash' : 'pi pi-eye'" text rounded severity="secondary"
-                                :aria-label="t('web.network_detail.credential_secret')"
-                                v-tooltip.top="revealedSecrets.has(data.credential_id) ? t('web.network_detail.credential_hide_secret') : t('web.network_detail.credential_show_secret')"
-                                @click="toggleSecretRevealed(data)" />
-                            <Button icon="pi pi-copy" text rounded severity="secondary"
-                                :aria-label="t('web.network_detail.credential_copy_secret')"
-                                v-tooltip.top="t('web.network_detail.credential_copy_secret')"
-                                @click="copyText(data.credential_secret, t('web.network_detail.credential_secret'))" />
-                        </div>
-                    </template></Column>
                     <Column :header="t('web.network_detail.credential_expiry')"><template #body="{ data }">
                         {{ new Date(data.expiry_unix * 1000).toLocaleString() }}
                     </template></Column>
@@ -1128,8 +1065,6 @@ const switchTab = async (tab: string) => {
                     </template></Column>
                     <Column :header="t('web.console.manage')"><template #body="{ data }">
                         <div class="flex items-center gap-1">
-                            <Button :label="t('web.network_detail.credential_show_command')" text size="small" severity="secondary"
-                                @click="showJoinCommand(data)" />
                             <Button :label="t('web.network_detail.revoke_credential')" text size="small" severity="danger"
                                 @click="revokeCredential(data)" />
                         </div>
@@ -1234,10 +1169,14 @@ const switchTab = async (tab: string) => {
                     <SelectButton v-model="addTtlHours" :options="addTtlOptions"
                         optionLabel="label" optionValue="value" size="small" />
                 </div>
+                <div v-if="requiresLegacyConsent" class="flex items-center gap-2">
+                    <input id="legacy-consent" v-model="legacyConsent" type="checkbox" />
+                    <label for="legacy-consent" class="text-sm">{{ locale === 'cn' ? '我了解此兼容模式会与成员共享网络密钥。' : 'I understand this compatibility mode shares the network secret with members.' }}</label>
+                </div>
             </div>
             <template #footer>
                 <Button :label="t('web.common.cancel')" icon="pi pi-times" text severity="secondary" @click="addMemberVisible = false" />
-                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="adding" :disabled="selectedDevices.length === 0"
+                <Button :label="t('web.common.confirm')" icon="pi pi-check" :loading="adding" :disabled="selectedDevices.length === 0 || (requiresLegacyConsent && !legacyConsent)"
                     @click="addMembers" />
             </template>
         </Dialog>
@@ -1326,7 +1265,7 @@ const switchTab = async (tab: string) => {
         </Dialog>
 
         <!-- generate credential dialog -->
-        <Dialog v-model:visible="generateVisible" modal class="console-dialog"
+        <Dialog v-model:visible="generateVisible" modal class="console-dialog" @hide="generatedCredential = null"
             :header="t('web.network_detail.generate_credential')" :style="{ width: '34rem' }">
             <div v-if="!generatedCredential" class="flex flex-col gap-3">
                 <div class="flex flex-col gap-1">
@@ -1361,22 +1300,6 @@ const switchTab = async (tab: string) => {
             </template>
         </Dialog>
 
-        <!-- join command viewer -->
-        <Dialog :visible="joinCommandCredential !== null" modal class="console-dialog"
-            :header="t('web.network_detail.join_command')" :style="{ width: '42rem' }"
-            @update:visible="joinCommandCredential = null">
-            <div v-if="joinCommandCredential" class="flex flex-col gap-3">
-                <SelectButton v-model="joinFormat" :options="joinFormatOptions"
-                    optionLabel="label" optionValue="value" />
-                <div class="flex items-start gap-2">
-                    <pre class="flex-1 font-mono text-xs whitespace-pre-wrap break-all surface-100 rounded-md p-3 m-0 select-text">{{ joinText(joinCommandCredential.credential_secret) }}</pre>
-                    <Button icon="pi pi-copy" text rounded severity="secondary"
-                        :aria-label="t('web.network_detail.credential_copy_command')"
-                        v-tooltip.top="t('web.network_detail.credential_copy_command')"
-                        @click="copyText(joinText(joinCommandCredential.credential_secret), t('web.network_detail.join_command'))" />
-                </div>
-            </div>
-        </Dialog>
 
         <!-- node detail drawer -->
         <Drawer :visible="nodeDetailVisible" @update:visible="closeNodeDetail" position="right"

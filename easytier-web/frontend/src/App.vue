@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { I18nUtils } from 'easytier-frontend-lib'
-import { onMounted } from 'vue';
+import { defineAsyncComponent, onMounted } from 'vue';
 import { Toast, DynamicDialog } from 'primevue';
+
+const isDev = import.meta.env.DEV;
+const DevScenarioBar = isDev ? defineAsyncComponent(() => import('./components/DevScenarioBar.vue')) : null;
 
 onMounted(async () => {
   await I18nUtils.loadLanguageAsync(localStorage.getItem('lang') || 'en')
@@ -16,8 +19,8 @@ onMounted(async () => {
   <DynamicDialog />
 
   <RouterView />
+  <component :is="DevScenarioBar" v-if="isDev && DevScenarioBar" />
 </template>
-
 <style scoped>
 button {
   text-align: left;

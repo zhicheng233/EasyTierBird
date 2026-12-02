@@ -3,15 +3,16 @@ import { computed, ref, watch } from 'vue';
 import { v4 as uuidv4 } from 'uuid';
 import { Button, Drawer, InputNumber, InputText, InputSwitch, Message, MultiSelect, Select, SelectButton, useToast } from 'primevue';
 import { useI18n } from 'vue-i18n';
-import ApiClient, { type AclPolicy, type AclPolicyRule, type AclProtocolTarget, type AclSelector, type CentralNetworkMember } from '../modules/api';
+import ApiClient, { type AclPolicy, type AclPolicyRule, type AclProtocolTarget, type AclSelector, type CentralNetworkMember, type NetworkGroup } from '../modules/api';
 
 const props = defineProps<{
     api: ApiClient;
     networkId: string;
     members: CentralNetworkMember[] | undefined;
 }>();
+const emit = defineEmits<{ saved: [] }>();
 
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const toast = useToast();
 
 // ---- policy state -------------------------------------------------------------
@@ -21,6 +22,13 @@ const loading = ref(false);
 const saving = ref(false);
 const dirty = ref(false);
 const loadError = ref('');
+const groups = ref<NetworkGroup[]>([]);
+const revision = ref<string>();
+const conflict = ref(false);
+const conflictText = computed(() => locale.value === 'cn'
+    ? '策略已被其他用户更改。请重新加载最新版本后再编辑。'
+    : 'The policy changed elsewhere. Reload the latest version before editing again.');
+const reloadText = computed(() => locale.value === 'cn' ? '重新加载策略' : 'Reload policy');
 
 const memberName = (member_id: string) => {
     const member = props.members?.find(m => m.member_id === member_id);
@@ -33,6 +41,9 @@ const loadPolicy = async () => {
     try {
         const info = await props.api.get_network_acl_policy(props.networkId);
         policy.value = info.policy;
+        groups.value = info.groups;
+        revision.value = info.revision;
+        conflict.value = false;
         dirty.value = false;
     } catch (e) {
         console.error(e);
@@ -49,11 +60,19 @@ const enabledCount = computed(() => policy.value.rules.filter(r => r.enabled).le
 const save = async () => {
     saving.value = true;
     try {
-        const info = await props.api.update_network_acl_policy(props.networkId, policy.value);
+        const info = await props.api.update_network_acl_policy(props.networkId, policy.value, revision.value);
         policy.value = info.policy;
+        groups.value = info.groups;
+        revision.value = info.revision;
+        conflict.value = false;
         dirty.value = false;
+        emit('saved');
         toast.add({ severity: 'success', summary: t('web.acl.saved'), life: 2000 });
     } catch (e: any) {
+        if (e?.response?.status === 409) {
+            conflict.value = true;
+            return;
+        }
         console.error(e);
         toast.add({ severity: 'error', summary: e?.response?.data?.message ?? t('web.acl.save_failed'), life: 5000 });
     } finally {
@@ -112,9 +131,7 @@ const sourceOptions = computed(() => [
         label: `${memberName(m.member_id)}${m.virtual_ipv4 ? ` (${m.virtual_ipv4})` : ''}`,
         value: `member:${m.member_id}`,
     })),
-    ...[...new Set(policy.value.rules.flatMap(rule => rule.sources
-        .filter(source => source.type === 'group')
-        .map(source => source.name)))].map(name => ({ label: name, value: `group:${name}` })),
+    ...groups.value.map(group => ({ label: group.name, value: `group:${group.name}` })),
 ]);
 
 const targetOptions = computed(() => {
@@ -124,6 +141,7 @@ const targetOptions = computed(() => {
             label: `${memberName(m.member_id)}${m.virtual_ipv4 ? ` (${m.virtual_ipv4})` : ''}`,
             value: `member:${m.member_id}`,
         })),
+        ...groups.value.map(group => ({ label: group.name, value: `group:${group.name}` })),
     ];
     for (const m of props.members ?? []) {
         for (const cidr of m.proxy_cidrs ?? []) {
@@ -178,8 +196,7 @@ const portEntries = (target: AclProtocolTarget | undefined): PortEntry[] =>
 const swapSourceTarget = () => {
     const sources = editor.value.sourceValues;
     const targets = editor.value.targetValues.filter(v => !v.startsWith('subnet:'));
-    if (editor.value.targetValues.some(v => v.startsWith('subnet:'))
-        || sources.some(v => v.startsWith('group:'))) return;
+    if (editor.value.targetValues.some(v => v.startsWith('subnet:'))) return;
     editor.value.sourceValues = targets;
     editor.value.targetValues = sources;
 };
@@ -283,6 +300,15 @@ const selectorLabel = (selector: AclSelector): string => {
     }
 };
 
+const selectorIcon = (selector: AclSelector): string => {
+    switch (selector.type) {
+        case 'all': return 'pi pi-globe';
+        case 'member': return 'pi pi-desktop';
+        case 'subnet': return 'pi pi-sitemap';
+        case 'group': return 'pi pi-folder';
+    }
+};
+
 const protocolLabel = (target: AclProtocolTarget): string => {
     const proto = target.protocol.toUpperCase();
     if (target.protocol === 'icmp') return 'ICMP';
@@ -313,11 +339,12 @@ const defaultActionOptions = [
                 <span v-if="dirty" class="text-xs" style="color: var(--p-orange-400)">{{ t('web.acl.unsaved') }}</span>
                 <Button icon="pi pi-plus" :label="t('web.acl.add_rule')" size="small" @click="openCreateRule" />
                 <Button icon="pi pi-check" :label="t('web.acl.save')" size="small" severity="primary"
-                    :loading="saving" :disabled="!dirty" @click="save" />
+                    :loading="saving" :disabled="!dirty || conflict" @click="save" />
             </div>
         </div>
 
         <Message v-if="loadError" severity="error">{{ loadError }}</Message>
+        <Message v-if="conflict" severity="warn" :closable="false">{{ conflictText }} <Button :label="reloadText" text @click="loadPolicy" /></Message>
 
         <div class="console-panel">
             <div v-if="policy.rules.length === 0" class="console-empty-state">
@@ -348,11 +375,11 @@ const defaultActionOptions = [
                         <div class="flex items-center gap-2 flex-wrap text-xs mt-1">
                             <span class="muted">{{ t('web.acl.source') }}</span>
                             <span v-for="source in rule.sources" :key="`s-${rule.id}-${selectorLabel(source)}`"
-                                class="acl-chip">{{ selectorLabel(source) }}</span>
+                                class="acl-chip"><i :class="selectorIcon(source)" class="text-[10px] mr-1" aria-hidden="true"></i>{{ selectorLabel(source) }}</span>
                             <i class="pi pi-arrow-right muted" aria-hidden="true"></i>
                             <span class="muted">{{ t('web.acl.target') }}</span>
                             <span v-for="target in rule.destinations" :key="`d-${rule.id}-${selectorLabel(target)}`"
-                                class="acl-chip">{{ selectorLabel(target) }}</span>
+                                class="acl-chip"><i :class="selectorIcon(target)" class="text-[10px] mr-1" aria-hidden="true"></i>{{ selectorLabel(target) }}</span>
                             <span class="muted">·</span>
                             <span v-for="target in rule.protocols" :key="`p-${rule.id}-${target.protocol}`"
                                 class="acl-chip proto">{{ protocolLabel(target) }}</span>
@@ -387,7 +414,7 @@ const defaultActionOptions = [
                     <div class="flex items-center justify-between">
                         <label class="text-sm font-medium">{{ t('web.acl.source') }}</label>
                         <Button :label="t('web.acl.swap')" text size="small"
-                        :disabled="editor.targetValues.some(v => v.startsWith('subnet:')) || editor.sourceValues.some(v => v.startsWith('group:'))" @click="swapSourceTarget" />
+                        :disabled="editor.targetValues.some(v => v.startsWith('subnet:'))" @click="swapSourceTarget" />
                     </div>
                     <MultiSelect v-model="editor.sourceValues" :options="sourceOptions" optionLabel="label"
                         optionValue="value" filter :maxSelectedLabels="6" :placeholder="t('web.acl.source_placeholder')"

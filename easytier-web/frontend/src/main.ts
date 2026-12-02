@@ -18,6 +18,14 @@ import DeviceManagement from './components/DeviceManagement.vue'
 import Dashboard from './components/Dashboard.vue'
 import NetworkList from './components/NetworkList.vue'
 import NetworkDetail from './components/NetworkDetail.vue'
+import Management from './components/Management.vue'
+import ControlCenter from './components/ControlCenter.vue'
+import GroupsView from './components/GroupsView.vue'
+import SetupKeysView from './components/SetupKeysView.vue'
+import AccessControlView from './components/AccessControlView.vue'
+import NetworkRoutingView from './components/NetworkRoutingView.vue'
+import SettingsView from './components/SettingsView.vue'
+import AuditEventsView from './components/AuditEventsView.vue'
 import DialogService from 'primevue/dialogservice';
 import ToastService from 'primevue/toastservice';
 
@@ -68,6 +76,46 @@ const routes = [
                 path: 'networks/:networkId',
                 name: 'networkDetail',
                 component: NetworkDetail,
+            },
+            {
+                path: 'management',
+                name: 'management',
+                component: Management,
+            },
+            {
+                path: 'control-center',
+                name: 'controlCenter',
+                component: ControlCenter,
+            },
+            {
+                path: 'groups',
+                name: 'groups',
+                component: GroupsView,
+            },
+            {
+                path: 'setup-keys',
+                name: 'setupKeys',
+                component: SetupKeysView,
+            },
+            {
+                path: 'access-control',
+                name: 'accessControl',
+                component: AccessControlView,
+            },
+            {
+                path: 'routing',
+                name: 'networkRouting',
+                component: NetworkRoutingView,
+            },
+            {
+                path: 'settings',
+                name: 'consoleSettings',
+                component: SettingsView,
+            },
+            {
+                path: 'audit-events',
+                name: 'auditEvents',
+                component: AuditEventsView,
             },
         ]
     },

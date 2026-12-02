@@ -712,6 +712,235 @@ web:
     theme: 主题
     logout: 退出登录
 
+  nb:
+    control_center: 控制中心
+    peers: 节点
+    groups: 分组
+    setup_keys: 注册密钥
+    section_networking: 网络与策略
+    access_control: 访问控制
+    network_routing: 网络路由与地址
+    networks: 网络管理
+    section_account: 账户与审计
+    settings: 设置
+    audit_events: 审计事件
+    collapse_sidebar: 折叠侧边栏
+    active_network: 当前网络
+    select_network: 选择网络
+    no_networks: 暂无网络
+    create_network_cta: 创建网络
+    controller: 控制器
+    live: 实时
+    stale: 数据滞后
+    unavailable: 不可用
+    perspective_peer: 节点视角
+    perspective_group: 分组策略
+    perspective_networks: 网络全景
+    search_graph: 筛选节点、IP、分组或规则...
+    add_rule: 新增规则
+    add_peer: 添加节点
+    create_network: 创建网络
+    zoom_in: 放大
+    zoom_out: 缩小
+    zoom_fit: 适应画布
+    expand_group: 展开分组成员
+    collapse_group: 收起分组成员
+    inspector: 详情面板
+    peers_count: "{count} 个节点"
+    rules_count: "{count} 条规则"
+    perspective_connections: 连接状态
+    legend_title: 图例
+    legend_show: 显示图例
+    legend_hide: 隐藏图例
+    legend_nodes: 卡片类型
+    legend_edges: 连线含义
+    node_type_group: 分组
+    node_type_peer: 节点
+    node_type_policy: 访问策略
+    node_type_subnet: 子网路由
+    node_type_gateway: 网关 / 控制器
+    node_type_network: 虚拟网络
+    edge_allow: 允许策略
+    edge_deny: 拒绝策略
+    edge_p2p: 直连 P2P
+    edge_relay: 中继转发
+    edge_route: 路由 / 成员关系
+    conn_overview_title: 节点间连接状态
+    conn_matrix_title: 节点连通矩阵
+    conn_list_title: 活跃链路明细
+    conn_protocol_breakdown: 传输协议分布
+    conn_direct_count: 直连 P2P
+    conn_relay_count: 中继转发
+    conn_route_count: 多跳路由
+    conn_total_links: 活跃链路数
+    conn_source: 源节点
+    conn_target: 目标节点
+    conn_mode: 连接方式
+    conn_protocol: 网络协议
+    conn_traffic: 流量
+    conn_empty: 暂未观测到节点间的活跃链路
+    conn_empty_hint: 当网络中至少有两个在线节点建立 P2P 或中继会话后，连接矩阵和协议分布将在此实时展示。
+    peer_connections: 对端连接状态
+    no_peer_connections: 暂无与其他节点的活跃连接
+    routes_count: "{count} 条路由"
+    empty_graph_title: 该网络暂无节点
+    empty_graph_hint: 添加设备或创建注册密钥后，即可在此查看节点拓扑与访问策略图谱。
+    no_network_graph_hint: 请先创建一个虚拟网络，以可视化展示节点、策略流向与网关关系。
+    open_in_acl: 前往访问控制
+    open_in_routing: 前往网络路由
+    open_in_groups: 前往分组管理
+    open_in_networks: 前往网络管理
+    view_node_detail: 查看节点运行详情
+    default_allow_rule: 默认放行
+    default_deny_rule: 默认拒绝
+    all_peers: 全部节点
+    transport: 传输协议
+    latency: 延迟
+    direct_p2p: 直连 P2P
+    relayed: 中继转发
+    subnet_route: 子网路由
+    gateway_relay: 网关中继
+    click_node_hint: 点击任意节点可查看关联链路、成员分组或规则明细
+    members_in_group: 分组成员
+    rule_sources: 来源
+    rule_destinations: 目标
+    rule_protocols: 协议
+    rule_action: 动作
+    rule_status: 规则状态
+    network_overview: 网络概览
+    add_peer_title: 接入新节点
+    status_all: 全部
+    status_online: 在线
+    status_pending: 待批准
+    status_revoked: 已吊销
+    enrollment_status: 注册状态
+    pending: 待批准
+    approved: 已批准
+    active: 已激活
+    revoked: 已吊销
+    expired: 已过期
+    offline: 离线
+    approve: 批准
+    revoke: 吊销
+    rotate_token: 轮换令牌
+    approve_groups: 默认分组
+    one_time_command_title: 一次性接入命令
+    one_time_command_hint: 请立即复制此命令并在目标设备上执行，关闭后将不再显示。
+    copy_command: 复制命令
+    dismiss: 关闭
+    quick_setup_key: 生成注册密钥
+    legacy_enroll_hint: 或使用控制器接入命令进行设备注册
+    groups_title: 分组
+    groups_desc: 将节点归类为逻辑分组，便于在访问控制规则与注册密钥中复用。
+    add_group: 添加分组
+    group_name: 分组名称
+    group_name_placeholder: 例如：engineering、prod-db
+    edit_members: 编辑成员
+    used_in_policies: 策略引用
+    rules_suffix: "{count} 条规则"
+    delete_group_confirm: 确定删除分组“{name}”？引用该分组的策略规则可能需要同步更新。
+    groups_empty: 暂无分组
+    groups_empty_hint: 创建分组以组织节点并简化访问控制策略配置。
+    conflict_reload: 服务器状态已更改，请重新加载最新数据后再试。
+    reload: 重新加载
+    no_members_assigned: 尚未分配成员
+    group_saved: 分组已更新
+    group_exists: 已存在同名分组
+    setup_keys_title: 注册密钥
+    setup_keys_desc: 生成预授权或可复用的注册密钥，自动完成无头服务器与节点的接入注册。
+    create_setup_key: 创建注册密钥
+    key_id: 密钥 ID
+    scope: 网络范围
+    all_networks: 全局（所有网络）
+    key_type: 密钥类型
+    reusable: 可复用
+    one_off: 一次性
+    max_uses: 最大使用次数
+    remaining_uses: 剩余次数
+    expires_in: 有效期
+    ttl_1h: 1 小时
+    ttl_24h: 24 小时
+    ttl_7d: 7 天
+    ttl_30d: 30 天
+    auto_groups: 自动加入分组
+    expires_at: 到期时间
+    status: 状态
+    revoke_key_confirm: 确定吊销注册密钥 {id}？后续使用该密钥的注册将失败。
+    setup_keys_empty: 暂无注册密钥
+    setup_keys_empty_hint: 创建注册密钥以生成新节点的接入命令。
+    key_active: 有效
+    key_exhausted: 已耗尽
+    key_expired: 已过期
+    access_control_title: 访问控制
+    access_control_desc: 配置网络默认流控策略与基于节点、分组和子网的零信任防火墙规则。
+    default_posture: 默认策略
+    active_rules_count: 已启用规则
+    defined_groups_count: 分组数量
+    view_control_center: 在控制中心查看
+    routing_title: 网络路由与地址
+    routing_desc: 管理成员通告的子网路由、虚拟 IPAM 地址池、中继节点及传输配置档位。
+    tab_routes: 子网路由
+    tab_ipam: IPAM 地址池
+    tab_relays_transport: 中继与传输
+    subnet_cidr: 子网 CIDR
+    routing_peer: 路由节点
+    peer_status: 节点状态
+    edit_routes: 编辑路由
+    add_route: 添加路由
+    routes_empty: 暂无子网路由
+    routes_empty_hint: 在路由节点上配置本地局域网 CIDR，使其可被虚拟网络访问。
+    select_member: 选择路由节点
+    cidr_input_label: 子网 CIDR（逗号或换行分隔）
+    ipam_cidr_label: 虚拟网段 CIDR
+    ipam_available: 可用 IP 数
+    ipam_allocated: 已分配 IP
+    ipam_source: 分配方式
+    ipam_status: 状态
+    ipam_explicit: 手动指定
+    ipam_auto: 自动分配
+    ipam_assigned: 已分配
+    ipam_unassigned: 未分配
+    ipam_empty: 暂无 IPAM 分配记录
+    ipam_utilization: 网段利用率
+    gateway_status: 内置网关
+    relay_urls: 已配置的中继 / 节点地址
+    relay_data: 数据中继
+    relay_data_enabled: 已开启数据中继
+    relay_data_disabled: 仅发现与信令辅助
+    no_relay_urls: 未显式配置中继节点 URL
+    transport_profile: 传输模式
+    profile_balanced: 均衡模式（默认）
+    profile_balanced_desc: 自动使用 P2P UDP 打洞、QUIC、TCP 与中继回退。
+    profile_tcp_first: TCP 优先
+    profile_tcp_first_desc: 禁用 UDP 打洞与 QUIC，优先使用 TCP/WS 传输以适应受限网络。
+    profile_websocket_only: 仅 WebSocket
+    profile_websocket_only_desc: 强制所有节点连接仅使用 ws:// 或 wss:// WebSocket 地址。
+    profile_relay_only: 仅中继
+    profile_relay_only_desc: 强制所有节点 RPC 与流量经由中继节点转发，不尝试直连 P2P。
+    transport_ws_warning: 「仅 WebSocket」模式要求网络至少配置一个 ws:// 或 wss:// 对等节点或公共服务器地址。
+    save_profile: 保存传输模式
+    profile_saved: 传输模式已更新
+    settings_title: 设置
+    settings_desc: 管理当前激活网络的基础配置、密钥轮换及控制台账户设置。
+    network_settings_card: 当前网络配置
+    account_settings_card: 账户与控制器
+    controller_info: 控制器信息
+    username: 用户名
+    display_name: 显示名称
+    protocol: 配置协议
+    change_password: 修改密码
+    audit_title: 审计事件
+    audit_desc: 审计安全相关的设备注册、策略变更、分组调整、IPAM 及网络操作记录。
+    search_audit: 搜索事件类型、目标或详情...
+    filter_event_type: 事件类型
+    all_events: 全部事件
+    event_time: 时间
+    event_type: 事件
+    event_target: 目标
+    event_details: 详情
+    audit_empty: 暂无审计事件
+    audit_empty_hint: 控制平面操作记录将按时间顺序展示在这里。
+
 mode:
   title: 模式
   switch_mode: 切换模式
